@@ -1,5 +1,5 @@
 """Trouting: an autorouter for KiCad boards."""
-__version__ = "0.4.8"
+__version__ = "0.4.9"
 
 
 def keep_awake(pid):
