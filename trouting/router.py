@@ -57,6 +57,7 @@ class Options:
     fanout_neck = True       # nets of the Default width may narrow to the board's minimum track,
     fanout_mm = 1.0          # this close to their own pads (to get out from between fine-pitch pins)
     neck_switch = 6.0        # cells of track a change of width costs (else it flickers wide-narrow-wide)
+    hmul = 1.0               # weight on A*'s estimate (1: exact shortest paths; more: faster, a little longer)
     turn_cost = 0.3          # cells a change of direction costs (against needless zig-zags)
     spoke_cost = 0.0         # extra cost per step across a thermal pad's spoke and where it lands
                              # (up front, for every pad; 0: off, starved pads are fed after routing)
@@ -370,6 +371,7 @@ class Router:
                     for idx in cors:
                         if idx is not None:
                             self.grid.hist[idx] = np.maximum(self.grid.hist[idx], c)
+                            self.grid.touch_hist(idx)
             self.spoke_info[(n, l)] = (mask, rings)
 
     def pour_mask(self, n, l):
@@ -532,6 +534,7 @@ class Router:
             snap = {m: (list(self.paths.get(m, [])), list(self.failed.get(m, []))) for m in hit}
             for k in range(K):
                 self.grid.occ[k * N + wall] += 1
+            self.grid.touch_occ(np.concatenate([k * N + wall for k in range(K)]))
             self.hard = True
             for m in hit:
                 self.stamp(m, -1)
@@ -542,6 +545,7 @@ class Router:
             self.hard = False
             for k in range(K):
                 self.grid.occ[k * N + wall] -= 1
+            self.grid.touch_occ(np.concatenate([k * N + wall for k in range(K)]))
             clean = not any(len(self.conflicts(m)) for m in hit)
             now = [x for x in self.starved((n, l)) if x[:3] == (n, l, i)]
             # (moving them may also cut a plane pour off from stubs that land on it)
@@ -678,7 +682,7 @@ class Router:
                                    kt2=p["kt2"], thr2=p["thr2"], own2=self.own2.get(n),
                                    neck_cost=self.o.neck_cost if self.neck_w[n] else 0.0,
                                    neck_switch=self.o.neck_switch, turn_cost=self.o.turn_cost,
-                                   neck=self.neck_cells.get(n))
+                                   neck=self.neck_cells.get(n), hmul=self.o.hmul)
             if path is None:
                 return None
             bad = self.close_vias(n, path)

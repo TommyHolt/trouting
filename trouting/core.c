@@ -29,6 +29,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <time.h>
+
+typedef struct { float g; int32_t parent; uint32_t seen; } snode_t;   /* seen: generation when g/parent were set */
+typedef struct { uint32_t gen; uint32_t mark; } mnode_t;
+typedef struct { float f, g; int32_t n; } hent_t;
 
 typedef struct {
     int W, H, L, K;
@@ -42,23 +48,27 @@ typedef struct {
     uint16_t *occ;          /* K*N */
     float *hist;            /* N */
     float layer_cost[32];
-    /* search scratch, 2*N: (state, node) */
-    float *g;
-    int32_t *parent;
-    uint32_t *seen;         /* generation when g/parent were set */
-    uint32_t *mark_gen;
-    uint8_t *mark;          /* 1 source, 2 target, 4 own copper (always allowed), 8 no via,
+    /* search scratch, 2*N: (state, node); what a step reads together is stored together */
+    snode_t *sn;
+    mnode_t *mk;            /* mark: 1 source, 2 target, 4 own copper (always allowed), 8 no via,
                                16 own copper for a narrow track, 32 a narrow track may go here */
     uint32_t *stamp_gen;
     uint32_t gen, sgen;
-    int neck_region;        /* narrow tracks only where marked M_NECK (else anywhere) */
+    uint32_t qgen;          /* search generation: sn[].seen (a call may search more than once) */
+    hent_t *seeds; int64_t nseeds, cseeds;
+    int keepseeds;      /* 1: g_route1 reuses the seeds it kept last time (a second run of the same search) */
+    int neck_region;
+    uint32_t tgt_layers;
+    void *gpu;              /* gpu.h, when there's a GPU guide */    /* bit l: a target on layer l (the estimate adds a via where there's none) */        /* narrow tracks only where marked M_NECK (else anywhere) */
     /* heap */
-    float *hf;
-    int32_t *hn;
+    hent_t *he;
     int64_t hcap, hlen;
+    int64_t npop;           /* heap pops, all searches: the CPU's work (gpu.h compares its rate) */
 } grid_t;
 
 enum { M_SRC = 1, M_TGT = 2, M_OWN = 4, M_NOVIA = 8, M_OWN2 = 16, M_NECK = 32 };
+
+#include "gpu.h"
 
 grid_t *g_new(int W, int H, int L, int K, int C, const float *d1, const float *d2, const int32_t *n1,
               const uint8_t *via_block, const float *layer_cost)
@@ -71,64 +81,73 @@ grid_t *g_new(int W, int H, int L, int K, int C, const float *d1, const float *d
     for (int l = 0; l < L && l < 32; l++) G->layer_cost[l] = layer_cost[l];
     G->occ = calloc((size_t)K * G->N, sizeof *G->occ);
     G->hist = calloc(G->N, sizeof *G->hist);
-    G->g = malloc(2 * G->N * sizeof *G->g);
-    G->parent = malloc(2 * G->N * sizeof *G->parent);
-    G->seen = calloc(2 * G->N, sizeof *G->seen);
-    G->mark_gen = calloc(G->N, sizeof *G->mark_gen);
-    G->mark = calloc(G->N, 1);
+    G->sn = calloc(2 * G->N, sizeof *G->sn);
+    G->mk = calloc(G->N, sizeof *G->mk);
     G->stamp_gen = calloc(G->N, sizeof *G->stamp_gen);
     G->hcap = 1 << 20;
-    G->hf = malloc(G->hcap * sizeof *G->hf);
-    G->hn = malloc(G->hcap * sizeof *G->hn);
+    G->he = malloc(G->hcap * sizeof *G->he);
     return G;
 }
 
 void g_free(grid_t *G)
 {
-    free(G->occ); free(G->hist); free(G->g); free(G->parent); free(G->seen);
-    free(G->mark_gen); free(G->mark); free(G->stamp_gen); free(G->hf); free(G->hn);
+    gpu_free(G);
+    free(G->occ); free(G->hist); free(G->sn); free(G->mk); free(G->stamp_gen); free(G->he); free(G->seeds);
     free(G);
 }
 
 uint16_t *g_occ(grid_t *G) { return G->occ; }
 float *g_hist(grid_t *G) { return G->hist; }
 
-/* ---- heap ---- */
-static void hpush(grid_t *G, float f, int32_t n)
+/* a new search generation (all sn[] entries become unset) */
+static void qnext(grid_t *G)
+{
+    G->qgen++;
+    if (G->qgen == 0) { for (int64_t i = 0; i < 2 * G->N; i++) G->sn[i].seen = 0; G->qgen = 1; }
+}
+
+/* ---- heap ----
+ * Ordered by (f, -g, node): a total order, so the order any two entries come out in
+ * doesn't depend on what else is in the queue (the GPU guide's pruning relies on it).
+ * Of equal estimates the one further along comes first (the usual A* tie-break: it
+ * heads for the target instead of widening the front), then the lower node. */
+static inline int hless(const hent_t *a, const hent_t *b) { return a->f < b->f || (a->f == b->f && (a->g > b->g || (a->g == b->g && a->n < b->n))); }
+
+static void hpush(grid_t *G, float f, float g, int32_t n)
 {
     if (G->hlen == G->hcap) {
         G->hcap *= 2;
-        G->hf = realloc(G->hf, G->hcap * sizeof *G->hf);
-        G->hn = realloc(G->hn, G->hcap * sizeof *G->hn);
+        G->he = realloc(G->he, G->hcap * sizeof *G->he);
     }
+    const hent_t e = {f, g, n};
     int64_t i = G->hlen++;
     while (i > 0) {
         int64_t p = (i - 1) / 2;
-        if (G->hf[p] <= f) break;
-        G->hf[i] = G->hf[p]; G->hn[i] = G->hn[p]; i = p;
+        if (!hless(&e, &G->he[p])) break;
+        G->he[i] = G->he[p]; i = p;
     }
-    G->hf[i] = f; G->hn[i] = n;
+    G->he[i] = e;
 }
 
 static int32_t hpop(grid_t *G, float *f)
 {
-    int32_t top = G->hn[0];
-    *f = G->hf[0];
-    float lf = G->hf[--G->hlen];
-    int32_t ln = G->hn[G->hlen];
+    int32_t top = G->he[0].n;
+    G->npop++;
+    *f = G->he[0].f;
+    hent_t last = G->he[--G->hlen];
     int64_t i = 0, n = G->hlen;
     for (;;) {
         int64_t c = 2 * i + 1;
         if (c >= n) break;
-        if (c + 1 < n && G->hf[c + 1] < G->hf[c]) c++;
-        if (G->hf[c] >= lf) break;
-        G->hf[i] = G->hf[c]; G->hn[i] = G->hn[c]; i = c;
+        if (c + 1 < n && hless(&G->he[c + 1], &G->he[c])) c++;
+        if (!hless(&G->he[c], &last)) break;
+        G->he[i] = G->he[c]; i = c;
     }
-    if (n) { G->hf[i] = lf; G->hn[i] = ln; }
+    if (n) G->he[i] = last;
     return top;
 }
 
-static inline uint8_t mk(const grid_t *G, int64_t v) { return G->mark_gen[v] == G->gen ? G->mark[v] : 0; }
+static inline uint32_t mk(const grid_t *G, int64_t v) { return G->mk[v].gen == G->gen ? G->mk[v].mark : 0; }
 
 static inline int static_ok(const grid_t *G, int64_t v, int net, float thr)
 {
@@ -163,16 +182,21 @@ void g_begin(grid_t *G, int cc)
 {
     if (cc < 0 || cc >= G->C) cc = 0;
     G->d1 = G->D1 + cc * G->N; G->d2 = G->D2 + cc * G->N; G->n1 = G->N1 + cc * G->N;
+    G->tgt_layers = 0;
+    if (G->gpu) gpu_begin(G);
     G->gen++;
-    if (G->gen == 0) { memset(G->mark_gen, 0, G->N * sizeof *G->mark_gen); memset(G->seen, 0, 2 * G->N * sizeof *G->seen); G->gen = 1; }
+    if (G->gen == 0) { memset(G->mk, 0, G->N * sizeof *G->mk); G->gen = 1; }
+    qnext(G);
 }
 
 void g_mark(grid_t *G, const int32_t *nodes, int64_t n, int bit)
 {
+    if (G->gpu) gpu_mark(G, nodes, n, bit);
     for (int64_t i = 0; i < n; i++) {
         int64_t v = nodes[i];
-        if (G->mark_gen[v] != G->gen) { G->mark_gen[v] = G->gen; G->mark[v] = 0; }
-        G->mark[v] |= bit;
+        if (G->mk[v].gen != G->gen) { G->mk[v].gen = G->gen; G->mk[v].mark = 0; }
+        G->mk[v].mark |= bit;
+        if (bit & M_TGT) G->tgt_layers |= 1u << (v / ((int64_t)G->W * G->H));
     }
 }
 
@@ -189,11 +213,11 @@ void g_mark(grid_t *G, const int32_t *nodes, int64_t n, int bit)
  * hard: other nets' copper is a wall, not a cost.
  * Writes the path target -> source into out (search nodes s*N + v, at most maxout);
  * returns its length, -1 if no path, -2 if the path didn't fit in out. */
-int64_t g_route(grid_t *G, int net, int kt, int kv, float thr, float vthr,
-             int kt2, float thr2, float neck_cost, float neck_switch, float turn_cost,
-             float via_cost, float pres, float hmul, int hard,
-             int x0, int y0, int x1, int y1, int tx0, int ty0, int tx1, int ty1,
-             int32_t *out, int64_t maxout)
+static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vthr,
+                     int kt2, float thr2, float neck_cost, float neck_switch, float turn_cost,
+                     float via_cost, float pres, float hmul, int hard,
+                     int x0, int y0, int x1, int y1, int tx0, int ty0, int tx1, int ty1,
+                     int32_t *out, int64_t maxout)
 {
     const int W = G->W, H = G->H, L = G->L;
     const int64_t WH = (int64_t)W * H, N = G->N;
@@ -209,89 +233,285 @@ int64_t g_route(grid_t *G, int net, int kt, int kv, float thr, float vthr,
     if (y0 < 0) y0 = 0;
     if (x1 >= W) x1 = W - 1;
     if (y1 >= H) y1 = H - 1;
-    uint32_t gen = G->gen;              /* the queue holds the seeds from g_seed */
-
-#define HEUR(x, y) ({ int ddx = (x) < tx0 ? tx0 - (x) : (x) > tx1 ? (x) - tx1 : 0; \
+    /* A track on a layer with no target needs at least one via: add the cheapest a via can cost */
+    const uint32_t tl = G->tgt_layers;
+#define VT(l) ((void)tl, 0.0f)
+#define HEUR(x, y, l) ({ int ddx = (x) < tx0 ? tx0 - (x) : (x) > tx1 ? (x) - tx1 : 0; \
                       int ddy = (y) < ty0 ? ty0 - (y) : (y) > ty1 ? (y) - ty1 : 0; \
                       int mn = ddx < ddy ? ddx : ddy, mx = ddx < ddy ? ddy : ddx; \
-                      hmul * minlc * (mx - mn + SQ2 * mn); })
+                      hmul * minlc * (mx - mn + SQ2 * mn) + VT(l); })
 
-    int64_t found = -1;
-    float f;
-    while (G->hlen) {
-        int64_t u = hpop(G, &f);
-        if (G->seen[u] != gen) continue;
-        float gu = G->g[u];
-        int s = u >= N;
-        int64_t n0 = u - s * N;                             /* the grid node */
-        int l = n0 / WH, xy = n0 % WH, x = xy % W, y = xy / W;
-        if (f > gu + HEUR(x, y) + 1e-3f) continue;        /* stale */
-        if (mk(G, n0) & M_TGT) { found = u; break; }
-        const uint16_t *occt = occs[s];
-        /* the direction we came in (none after a via, a width change, or at a source) */
-        int pdx = 0, pdy = 0;
-        if (G->parent[u] >= 0) {
-            int64_t pn = G->parent[u] % N;
-            if (pn / WH == l) { int pxy = pn % WH; pdx = x - pxy % W; pdy = y - pxy / W; }
+    /* the seeds g_seed queued: kept, since a call may search more than once */
+    if (!G->keepseeds) {
+        if (G->hlen > G->cseeds) { G->cseeds = G->hlen; G->seeds = realloc(G->seeds, G->cseeds * sizeof *G->seeds); }
+        G->nseeds = 0;
+        for (int64_t i = 0; i < G->hlen; i++) G->seeds[G->nseeds++] = (hent_t){G->sn[G->he[i].n].g, G->sn[G->he[i].n].g, G->he[i].n};
+    }
+
+    /* With a GPU guide (the exact cost to the targets, in a graph a little cheaper than
+     * the real one): mode 1, A* led by the guide, finds a path fast and so a bound U on
+     * the cost. Mode 2 then runs the plain search (the same order, the same estimate, as
+     * mode 0, the CPU's) but never queues a node that can't be on a path within U. Such a
+     * node can't change what the plain search does to any node that is within U (a total
+     * order in the queue, and the guide being consistent, see to that), so when mode 2
+     * finds a path within U it is the very path mode 0 would find, at a fraction of the
+     * work. Otherwise (U was too tight) mode 0 runs. The GPU only ever saves time. */
+    const int UF = G->gpu && gpu_field(G, net, kt, kt2, kv, S, hard, thr, thr2, vthr, neck_cost, pres, via_cost, minlc, x0, y0, x1, y1);
+    int mode = UF ? 1 : 0;
+    float U = INFINITY;
+#define GHP(v, x, y) (GH(G, v, x, y) * (1.0f - 1e-4f) - 1e-3f)    /* a little under the guide: rounding can't prune too much */
+#define ORD(v, x, y, l) (mode == 1 ? GH(G, v, x, y) : HEUR(x, y, l))   /* modes 0, 2, 3: the CPU's order */
+#define PRUNE(v, x, y, gv) (mode == 1 ? GH(G, v, x, y) == INFINITY : mode == 2 ? (gv) + GHP(v, x, y) > U : 0)
+    int64_t found;
+    static int64_t *p2; static int64_t cap2;      /* (debug check) */
+    int64_t n2 = 0;
+    float g2 = 0;
+    for (;;) {
+        qnext(G);
+        const uint32_t gen = G->qgen;
+        G->hlen = 0;
+        for (int64_t i = 0; i < G->nseeds; i++) {
+            int32_t sv = G->seeds[i].n;
+            float g0 = G->seeds[i].f;
+            int64_t v = sv % N;
+            int xy = v % WH, x = xy % W, y = xy / W;
+            if (PRUNE(v, x, y, g0)) continue;
+            G->sn[sv].seen = gen; G->sn[sv].g = g0; G->sn[sv].parent = -1;
+            hpush(G, g0 + ORD(v, x, y, v / WH), g0, sv);
         }
-        for (int d = 0; d < 8; d++) {
-            int nx = x + DX[d], ny = y + DY[d];
-            if (nx < x0 || nx > x1 || ny < y0 || ny > y1) continue;
-            int64_t v = l * WH + (int64_t)ny * W + nx;
-            if (!track_ok(G, v, net, thrs[s], s)) continue;
-            if (hard && occt[v]) continue;
-            float c = (d < 4 ? 1.0f : SQ2) * mult[s] * G->layer_cost[l] * (1.0f + G->hist[v]) * (1.0f + pres * occt[v]);
-            if ((pdx || pdy) && (DX[d] != pdx || DY[d] != pdy)) c += turn_cost;
-            float gv = gu + c;
-            int64_t sv = s * N + v;
-            if (G->seen[sv] != gen || gv < G->g[sv]) {
-                G->seen[sv] = gen; G->g[sv] = gv; G->parent[sv] = u;
-                hpush(G, gv + HEUR(nx, ny), sv);
+        found = -1;
+        float f;
+        while (G->hlen) {
+            int64_t u = hpop(G, &f);
+            if (G->sn[u].seen != gen) continue;
+            float gu = G->sn[u].g;
+            int s = u >= N;
+            int64_t n0 = u - s * N;                             /* the grid node */
+            int l = n0 / WH, xy = n0 % WH, x = xy % W, y = xy / W;
+            if (f > gu + ORD(n0, x, y, l) + 1e-3f) continue;        /* stale */
+            if (mk(G, n0) & M_TGT) { found = u; break; }
+            const uint16_t *occt = occs[s];
+            /* the direction we came in (none after a via, a width change, or at a source) */
+            int pdx = 0, pdy = 0;
+            if (G->sn[u].parent >= 0) {
+                int64_t pn = G->sn[u].parent % N;
+                if (pn / WH == l) { int pxy = pn % WH; pdx = x - pxy % W; pdy = y - pxy / W; }
             }
-        }
-        if (S == 2) {                                    /* change width here */
-            int s2 = 1 - s;
-            if (track_ok(G, n0, net, thrs[s2], s2) && !(hard && occs[s2][n0])) {
-                float gv = gu + neck_switch * (1.0f + pres * occs[s2][n0]);
-                int64_t sv = s2 * N + n0;
-                if (G->seen[sv] != gen || gv < G->g[sv]) {
-                    G->seen[sv] = gen; G->g[sv] = gv; G->parent[sv] = u;
-                    hpush(G, gv + HEUR(x, y), sv);
-                }
-            }
-        }
-        if (L > 1 && via_ok(G, xy, net, vthr)) {
-            int o = 0;
-            float hs = 0;
-            for (int l2 = 0; l2 < L; l2++) {
-                int64_t v = l2 * WH + xy;
-                if (occv[v] > o) o = occv[v];
-                hs += G->hist[v];
-            }
-            float c = via_cost * (1.0f + hs / L) * (1.0f + pres * o);
-            if (hard && o) goto novia;
-            for (int l2 = 0; l2 < L; l2++) {
-                if (l2 == l) continue;
-                int64_t v = l2 * WH + xy;
+            for (int d = 0; d < 8; d++) {
+                int nx = x + DX[d], ny = y + DY[d];
+                if (nx < x0 || nx > x1 || ny < y0 || ny > y1) continue;
+                int64_t v = l * WH + (int64_t)ny * W + nx;
                 if (!track_ok(G, v, net, thrs[s], s)) continue;
+                if (hard && occt[v]) continue;
+                float c = (d < 4 ? 1.0f : SQ2) * mult[s] * G->layer_cost[l] * (1.0f + G->hist[v]) * (1.0f + pres * occt[v]);
+                if ((pdx || pdy) && (DX[d] != pdx || DY[d] != pdy)) c += turn_cost;
                 float gv = gu + c;
                 int64_t sv = s * N + v;
-                if (G->seen[sv] != gen || gv < G->g[sv]) {
-                    G->seen[sv] = gen; G->g[sv] = gv; G->parent[sv] = u;
-                    hpush(G, gv + HEUR(x, y), sv);
+                if (G->sn[sv].seen != gen || gv < G->sn[sv].g) {
+                    if (PRUNE(v, nx, ny, gv)) continue;
+                    G->sn[sv].seen = gen; G->sn[sv].g = gv; G->sn[sv].parent = u;
+                    hpush(G, gv + ORD(v, nx, ny, l), gv, sv);
+                }
+            }
+            if (S == 2) {                                    /* change width here */
+                int s2 = 1 - s;
+                if (track_ok(G, n0, net, thrs[s2], s2) && !(hard && occs[s2][n0])) {
+                    float gv = gu + neck_switch * (1.0f + pres * occs[s2][n0]);
+                    int64_t sv = s2 * N + n0;
+                    if ((G->sn[sv].seen != gen || gv < G->sn[sv].g) && !PRUNE(n0, x, y, gv)) {
+                        G->sn[sv].seen = gen; G->sn[sv].g = gv; G->sn[sv].parent = u;
+                        hpush(G, gv + ORD(n0, x, y, l), gv, sv);
+                    }
+                }
+            }
+            if (L > 1 && via_ok(G, xy, net, vthr)) {
+                int o = 0;
+                float hs = 0;
+                for (int l2 = 0; l2 < L; l2++) {
+                    int64_t v = l2 * WH + xy;
+                    if (occv[v] > o) o = occv[v];
+                    hs += G->hist[v];
+                }
+                float c = via_cost * (1.0f + hs / L) * (1.0f + pres * o);
+                if (hard && o) goto novia;
+                for (int l2 = 0; l2 < L; l2++) {
+                    if (l2 == l) continue;
+                    int64_t v = l2 * WH + xy;
+                    if (!track_ok(G, v, net, thrs[s], s)) continue;
+                    float gv = gu + c;
+                    int64_t sv = s * N + v;
+                    if ((G->sn[sv].seen != gen || gv < G->sn[sv].g) && !PRUNE(v, x, y, gv)) {
+                        G->sn[sv].seen = gen; G->sn[sv].g = gv; G->sn[sv].parent = u;
+                        hpush(G, gv + ORD(v, x, y, l2), gv, sv);
+                    }
+                }
+            }
+        novia:;
+        }
+        if (mode == 1) {
+            if (found >= 0) {
+                U = G->sn[found].g * (1.0f + 1e-4f) + 1e-2f;
+                /* pruning is only safe where the guide is exact */
+                mode = U < ((gpux_t *)G->gpu)->g.bnd ? 2 : 0;
+                if (!mode) ((gpux_t *)G->gpu)->g.n_fallback++;
+                continue;
+            }
+            /* the guide is exact until a source has a value: none had one, so there's no path */
+            int reach = 0;
+            for (int64_t i = 0; i < G->nseeds && !reach; i++) {
+                int64_t v = G->seeds[i].n % N; int xy = v % WH;
+                reach = GH(G, v, xy % W, xy / W) != INFINITY;
+            }
+            if (!reach && getenv("TR_GPU_CHECK")) { mode = 4; continue; }
+            if (!reach) return -1;
+            ((gpux_t *)G->gpu)->g.n_fallback++;
+            mode = 0;
+            continue;
+        }
+        if (mode == 2 && !(found >= 0 && G->sn[found].g <= U)) {
+            ((gpux_t *)G->gpu)->g.n_fallback++;
+            mode = 0;
+            continue;
+        }
+        if (mode == 2 && getenv("TR_GPU_CHECK")) {
+            /* debug: run the plain search too and compare */
+            n2 = 0;
+            for (int64_t v = found; v >= 0; v = G->sn[v].parent) {
+                if (n2 == cap2) { cap2 = cap2 ? 2 * cap2 : 4096; p2 = realloc(p2, cap2 * sizeof *p2); }
+                p2[n2++] = v;
+            }
+            g2 = G->sn[found].g;
+            mode = 3;      /* = mode 0, then compare */
+            continue;
+        cmp:;
+            static int nbad, nok;
+            int64_t n0c = 0, same = 1;
+            for (int64_t v = found; v >= 0; v = G->sn[v].parent, n0c++)
+                if (n0c >= n2 || p2[n0c] != v) same = 0;
+            if (n0c != n2) same = 0;
+            if (same) nok++;
+            else if (nbad++ < 6) {
+                fprintf(stderr, "CHECK net %d: pruned g %.4f (%ld nodes), plain g %.4f (%ld nodes), U %.4f, bnd %.4f, ok so far %d\n",
+                        net, g2, (long)n2, found >= 0 ? G->sn[found].g : -1.0f, (long)n0c, U, ((gpux_t *)G->gpu)->g.bnd, nok);
+                /* along the plain path: is the guide ever above what's left of it? */
+                if (found >= 0) {
+                    float gT = G->sn[found].g; int shown = 0;
+                    for (int64_t v = found; v >= 0 && shown < 5; v = G->sn[v].parent) {
+                        int64_t q = v % N; int xy = q % WH, x = xy % W, y = xy / W;
+                        float left = gT - G->sn[v].g, h = GH(G, q, x, y);
+                        if (h * (1.0f - 1e-4f) - 1e-3f > left) {
+                            fprintf(stderr, "   guide too high at node %ld (layer %ld, x %d, y %d, state %d): guide %.4f, real left %.4f, g %.4f\n",
+                                    (long)q, (long)(q / WH), x, y, (int)(v >= N), h, left, G->sn[v].g);
+                            shown++;
+                        }
+                    }
+                    if (!shown) fprintf(stderr, "   guide never too high on the plain path\n");
+                }
+            }
+            break;
+        }
+        if (mode == 3) goto cmp;
+        if (mode == 4) {
+            static int nnp, nnpbad;
+            nnp++;
+            if (found >= 0 && nnpbad++ < 6) {
+                int64_t q = found % N; int xy = q % WH;
+                fprintf(stderr, "CHECK net %d: guide said no path, plain search found one (g %.4f, target layer %ld x %d y %d; box %d..%d x %d..%d; %d no-path calls so far)\n",
+                        net, G->sn[found].g, (long)(q / WH), xy % W, xy / W, x0, x1, y0, y1, nnp);
+                int64_t v = found; int k = 0;
+                for (; v >= 0 && k < 400; v = G->sn[v].parent, k++) {}
+                /* where along the path does the guide turn infinite? */
+                int shown = 0;
+                for (v = found; v >= 0 && shown < 3; v = G->sn[v].parent) {
+                    int64_t q2 = v % N; int xy2 = q2 % WH;
+                    float h = GH(G, q2, xy2 % W, xy2 / W);
+                    if (h == INFINITY) {
+                        fprintf(stderr, "   guide infinite at layer %ld x %d y %d (g %.3f), rect %d..%d x %d..%d\n", (long)(q2 / WH), xy2 % W, xy2 / W,
+                                G->sn[v].g, ((gpux_t *)G->gpu)->g.rx0, ((gpux_t *)G->gpu)->g.rx1, ((gpux_t *)G->gpu)->g.ry0, ((gpux_t *)G->gpu)->g.ry1);
+                        shown++;
+                    }
                 }
             }
         }
-    novia:;
+        break;
     }
     if (found < 0) return -1;
     int64_t n = 0;
-    for (int64_t v = found; v >= 0; v = G->parent[v]) {
+    for (int64_t v = found; v >= 0; v = G->sn[v].parent) {
         if (n >= maxout) return -2;
         out[n++] = v;
     }
     return n;
 #undef HEUR
+#undef VT
+#undef GHP
+#undef ORD
+#undef PRUNE
+}
+
+/* g_route1, timed when the GPU could take it (gpu_want / gpu_learn in gpu.h) */
+int64_t g_route(grid_t *G, int net, int kt, int kv, float thr, float vthr,
+             int kt2, float thr2, float neck_cost, float neck_switch, float turn_cost,
+             float via_cost, float pres, float hmul, int hard,
+             int x0, int y0, int x1, int y1, int tx0, int ty0, int tx1, int ty1,
+             int32_t *out, int64_t maxout)
+{
+#define ROUTE1 g_route1(G, net, kt, kv, thr, vthr, kt2, thr2, neck_cost, neck_switch, turn_cost, via_cost, pres, hmul, hard, \
+                        x0, y0, x1, y1, tx0, ty0, tx1, ty1, out, maxout)
+    gpux_t *X = G->gpu;
+    const int64_t area = (int64_t)(x1 - x0 + 1) * (y1 - y0 + 1);
+    if (!X || !X->on || area < X->g.minbox) return ROUTE1;
+    /* how far the nearest source (the queue g_seed filled) is from the targets' box */
+    int64_t dist = INT64_MAX;
+    {
+        const int64_t WH = (int64_t)G->W * G->H;
+        for (int64_t i = 0; i < G->hlen; i++) {
+            int64_t xy = (G->he[i].n % G->N) % WH;
+            int x = xy % G->W, y = xy / G->W;
+            int dx = x < tx0 ? tx0 - x : x > tx1 ? x - tx1 : 0, dy = y < ty0 ? ty0 - y : y > ty1 ? y - ty1 : 0;
+            int64_t d = dx > dy ? dx : dy;
+            if (d < dist) dist = d;
+        }
+        if (dist == INT64_MAX) dist = 0;
+    }
+    const int key = lb_key(area, dist);
+    const int k0 = X->g.nbusy > 1 ? gpu_others(&X->g, 0) : 0;   /* on the GPU now */
+    const int64_t pop0 = G->npop;
+    const int w = gpu_want(X, key, k0);
+    /* timing both ways: every other pair runs the CPU first, so neither run always
+       finds the caches warm from the other */
+    const int cpu_first = w == 2 && X->flip;
+    X->want = w != 0 && !cpu_first;
+    X->used = 0;
+    X->pairing = w == 2;
+    X->t_up = 0;
+    X->tf = 0; X->kf = 0;
+    double t0 = now_s();
+    int64_t r = ROUTE1;
+    double dt = now_s() - t0;
+    if (w == 2 && (X->used || cpu_first)) {   /* and again the other way: the same path, timed */
+        X->want = cpu_first;
+        X->used = 0;
+        G->keepseeds = 1;              /* the first run used up the queue g_seed filled */
+        t0 = now_s();
+        int64_t r2 = ROUTE1;
+        double dt2 = now_s() - t0;
+        G->keepseeds = 0;
+        if (cpu_first && X->used) gpu_pair(X, key, dt2, dt);
+        else if (!cpu_first) gpu_pair(X, key, dt, dt2);
+        X->flip = !X->flip;
+        X->pairing = 0;            /* (the GPU was busy for a CPU-first pair: none this time) */
+        if (r2 != r) fprintf(stderr, "trouting gpu: net %d: %ld cells one way, %ld the other\n", net, (long)r, (long)r2);
+        r = r2;
+    } else {
+        X->pairing = 0;
+        if (!w) X->n_cpu++;
+        gpu_spent(X, key, dt);
+        if (!X->used) cpu_rate(X, k0, G->npop - pop0, dt);
+    }
+    X->want = 1;
+    return r;
+#undef ROUTE1
 }
 
 /* Seed the search with the source nodes (call after g_begin/g_mark, before g_route).
@@ -320,8 +540,8 @@ int64_t g_seed(grid_t *G, const int32_t *src, int64_t n, int net, float thr, flo
             int mn = ddx < ddy ? ddx : ddy, mx = ddx < ddy ? ddy : ddx;
             int64_t sv = s * G->N + v;
             float g0 = G->hist[v] + pres * o;
-            G->seen[sv] = G->gen; G->g[sv] = g0; G->parent[sv] = -1;
-            hpush(G, g0 + hmul * minlc * (mx - mn + 1.41421356f * mn), sv);
+            G->sn[sv].seen = G->qgen; G->sn[sv].g = g0; G->sn[sv].parent = -1;
+            hpush(G, g0 + hmul * minlc * (mx - mn + 1.41421356f * mn), g0, sv);
             k++;
         }
     return k;
@@ -362,6 +582,7 @@ void g_stamp(grid_t *G, const int32_t *nodes, int64_t n, const uint8_t *thin, co
                             if (G->stamp_gen[v] == G->sgen) continue;
                             G->stamp_gen[v] = G->sgen;
                             occ[v] = (uint16_t)(occ[v] + sign);
+                            if (G->gpu) gpu_pend(&((gpux_t *)G->gpu)->g, (int64_t)k * G->N + v);
                         }
                     }
             }
@@ -391,5 +612,13 @@ int64_t g_conflicts(grid_t *G, const int32_t *nodes, int64_t n, const uint8_t *t
                 if (hadd > 0) G->hist[v] += hadd;
             }
         }
+    if (G->gpu && hadd > 0) for (int64_t i = 0; i < m; i++) gpu_hpend(&((gpux_t *)G->gpu)->g, out[i]);
     return m;
 }
+
+/* Python changed these occ (indices into all K classes) / hist entries itself: send them. */
+void g_gpu_touch_occ(grid_t *G, const int32_t *idx, int64_t n) { if (G->gpu) for (int64_t i = 0; i < n; i++) gpu_pend(&((gpux_t *)G->gpu)->g, idx[i]); }
+void g_gpu_touch_hist(grid_t *G, const int32_t *idx, int64_t n) { if (G->gpu) for (int64_t i = 0; i < n; i++) gpu_hpend(&((gpux_t *)G->gpu)->g, idx[i]); }
+
+/* the searches' steps so far (heap pops): their work, the same on any machine */
+int64_t g_npop(grid_t *G) { return G->npop; }

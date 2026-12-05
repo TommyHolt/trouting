@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,25 @@ _BOARD = None
 _PNG_DIR = None                                  # set when --png is asked for: each setup draws its result here
 DEFAULT_MINUTES = None                           # the routing's time, all setups together (None: no limit)
 _UNTIL = None                                    # when the routing has to be done (time.time()), or None
+_STOP = None                                     # file the setups read when to stop: work budget, not before (time.time())
+_STOP_MM = None
+
+
+class _Stopped(Exception):
+    pass
+
+
+def _check_stop(work):
+    """Before each search: stop this setup when a full route is in and this one has
+    searched more than the budget (see route_portfolio)."""
+    global _STOP_MM
+    if _STOP_MM is None:
+        import mmap
+        with open(_STOP, "r+b") as fh:
+            _STOP_MM = mmap.mmap(fh.fileno(), 16)
+    budget, not_before = struct.unpack_from("<dd", _STOP_MM, 0)
+    if budget > 0 and work > budget and time.time() > not_before:
+        raise _Stopped()
 
 
 def _route(setup):
@@ -144,7 +164,14 @@ def _route(setup):
         o.max_secs = max(60.0, 0.9 * (_UNTIL - time.time()))
     o.log = lambda *a: None
     t = time.time()
-    r = Router(_BOARD, o).run()
+    from . import core
+    core.WORK, core.ON_SEARCH = 0, _check_stop if _STOP else None
+    try:
+        r = Router(_BOARD, o).run()
+    except _Stopped:
+        return {"setup": setup, "stopped": True, "work": core.WORK, "secs": round(time.time() - t, 1)}
+    finally:
+        core.ON_SEARCH = None
     out = r.result()
     length = sum(((t_["a"][0] - t_["b"][0]) ** 2 + (t_["a"][1] - t_["b"][1]) ** 2) ** 0.5 for t_ in out["tracks"])
     n_unrouted = len(out["unrouted"])
@@ -161,13 +188,15 @@ def _route(setup):
     return {"setup": setup, "out": out, "unrouted": n_unrouted, "vias": len(out["vias"]), "png": png,
             "length": round(length, 1), "hot": hot, "hot_all": hot_all, "rounds": len(r.history), "secs": round(time.time() - t, 1),
             "stitches": getattr(r, "stitches", 0), "out_of_time": r.out_of_time,
-            "stalled": getattr(r, "stalled", False), "history": r.history}
+            "stalled": getattr(r, "stalled", False), "history": r.history, "work": core.WORK}
 
 
-def _init_route(board_json, png_dir, until=None):
+def _init_route(board_json, png_dir, until=None, stop=None):
     """Each worker's board (on Windows a worker is a fresh Python and reads it itself)."""
-    global _BOARD, _PNG_DIR, _BOARD_FROM, _UNTIL
+    global _BOARD, _PNG_DIR, _BOARD_FROM, _UNTIL, _STOP, _STOP_MM
     _PNG_DIR, _UNTIL = png_dir, until
+    if stop != _STOP:
+        _STOP, _STOP_MM = stop, None
     if _BOARD is None or _BOARD_FROM != board_json:
         from .board import Board
         with open(board_json, encoding="utf-8") as fh:
@@ -210,6 +239,11 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
     if minutes == "default":
         minutes = DEFAULT_MINUTES
     until = t + 60.0 * minutes if minutes else None
+    # when a setup routes everything, the others may take three times the search steps
+    # it took (the same on any machine), and at least 20 s more
+    fd, stop = tempfile.mkstemp(prefix="trouting-stop-")
+    os.write(fd, struct.pack("<dd", 0.0, 0.0))
+    os.close(fd)
     _init_route(board_json, png_dir, until)
     log("board read: %d x %d cells x %d layers, %d nets to join (%.1fs)"
         % (_BOARD.W, _BOARD.H, _BOARD.L, sum(1 for ts in _BOARD.terminals.values() if len(ts) > 1), time.time() - t))
@@ -218,24 +252,39 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
         log("  %d nets on fine-pitch pins take the board's smaller via size (%s)"
             % (len(_BOARD.fanout_via), ", ".join("%g/%g mm" % s for s in sizes)))
     setups = portfolio(tries, plane_cost)
-    from .parallel import Timeout, pmap
-    results = []
-    deadline = [None]
+    from .parallel import pmap
+    results, stopped, least, not_before = [], 0, None, 0.0
+    n_jobs = fit_jobs(jobs, len(setups), log)
+    _init_route(board_json, png_dir, until, stop)
     try:
         # forked workers share the board read above; spawned ones read it again
-        for res in pmap(_route, setups, fit_jobs(jobs, len(setups), log), deadline=lambda: deadline[0],
-                        init=_init_route, initargs=(board_json, png_dir, until)):
+        for res in pmap(_route, setups, n_jobs, init=_init_route, initargs=(board_json, png_dir, until, stop)):
+            if res.get("stopped"):
+                stopped += 1
+                continue
             log("  setup via %4.1f, plane %.1f: %2d unrouted, %3d vias, %6.0f mm  (%d rounds, %.0fs%s)"
                 % (res["setup"] + (res["unrouted"], res["vias"], res["length"], res["rounds"], res["secs"],
                                    ", out of time" if res["out_of_time"] else
                                    ", no calmer round" if res.get("stalled") else "")))
             results.append(res)
-            # one setup routed everything: the others get half as long again to do it with
-            # fewer vias, then the best so far is taken
-            if res["unrouted"] == 0 and deadline[0] is None:
-                deadline[0] = time.time() + max(20.0, 0.5 * (time.time() - t))
-    except Timeout as e:
-        log("  (stopped the %d setups still running: a full route is in, and they had half as long again)" % e.left)
+            # a setup routed everything: the others may take three times the search steps
+            # of the leanest full route, to do it with fewer vias. Counted in steps, not
+            # seconds, so which setups finish is the same on a faster machine. (Measured
+            # on the whole test set: three times loses no via against no cut at all, and
+            # saves the setups that would run for hours and not finish.)
+            if res["unrouted"] == 0 and (least is None or res["work"] < least):
+                least = res["work"]
+                not_before = not_before or time.time() + 20.0
+                with open(stop, "r+b") as fh:
+                    fh.write(struct.pack("<dd", 3.0 * least, not_before))
+    finally:
+        _init_route(board_json, png_dir, until)
+        try:
+            os.remove(stop)
+        except OSError:
+            pass
+    if stopped:
+        log("  (stopped %d setups: a full route is in, and they had three times its search steps)" % stopped)
     results.sort(key=lambda r: (r["unrouted"], r["vias"], r["length"]))
     return results[0]
 

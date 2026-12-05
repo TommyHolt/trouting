@@ -124,7 +124,10 @@ classes and rules are. Tracks you have **locked** in KiCad are kept.
 
 It runs twelve router setups in parallel (one per core) and keeps the best: the
 fewest unrouted connections, then the fewest vias, then the shortest copper.
-A run looks like this:
+Once one setup has routed everything, the others get three times its search
+steps to do it with fewer vias, then the rest are stopped. That is counted in
+steps, not seconds, so a board gives the same result on a fast machine as on a
+slow one. A run looks like this:
 
 ```
 reading board.kicad_pcb

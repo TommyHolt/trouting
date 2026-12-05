@@ -54,7 +54,7 @@ MINGW_DOCKERFILE = b"FROM debian:bookworm-slim\nRUN apt-get update && apt-get in
 
 
 def build_linux(src, out):
-    subprocess.check_call(["gcc"] + FLAGS + ["-fPIC", "-o", out, src, "-lm"])
+    subprocess.check_call(["gcc"] + FLAGS + ["-fPIC", "-o", out, src, "-lm", "-ldl"])
 
 
 def build_windows(src, out):
@@ -68,7 +68,7 @@ def build_windows(src, out):
         subprocess.run(["docker", "build", "-q", "-t", MINGW_IMAGE, "-"], input=MINGW_DOCKERFILE, check=True)
     d = os.path.dirname(out)
     subprocess.check_call(["docker", "run", "--rm", "--user", "%d:%d" % (os.getuid(), os.getgid()),
-                           "-v", "%s:/src/core.c:ro" % src, "-v", "%s:/out" % d, MINGW_IMAGE,
+                           "-v", "%s:/src:ro" % os.path.dirname(src), "-v", "%s:/out" % d, MINGW_IMAGE,
                            "x86_64-w64-mingw32-gcc"] + FLAGS + ["-static-libgcc", "-o", "/out/" + os.path.basename(out),
                                                                 "/src/core.c"])
 
@@ -87,7 +87,8 @@ def main():
     ap.add_argument("--mac-cores-to", metavar="DIR", help="on a Mac: build just its cores, into DIR")
     a = ap.parse_args()
     src = os.path.join(ROOT, "trouting", "core.c")
-    h = hashlib.sha1(open(src, "rb").read().replace(b"\r\n", b"\n")).hexdigest()[:12]      # as trouting/core.py names it
+    data = b"".join(open(os.path.join(ROOT, "trouting", f), "rb").read() for f in ("core.c", "gpu.h"))
+    h = hashlib.sha1(data.replace(b"\r\n", b"\n")).hexdigest()[:12]      # as trouting/core.py names it
     if a.mac_cores_to:
         os.makedirs(a.mac_cores_to, exist_ok=True)
         for arch in ("arm64", "x86_64"):
@@ -108,7 +109,7 @@ def main():
     elif a.cores:
         for c in mac:
             got = os.path.join(a.cores, os.path.basename(c))
-            if not os.path.exists(got):     # built from another core.c, or not at all
+            if not os.path.exists(got):     # built from another core.c/gpu.h, or not at all
                 sys.exit("make_pcm: no %s in %s (in there: %s)" % (os.path.basename(c), a.cores,
                          ", ".join(os.path.basename(f) for f in glob.glob(os.path.join(a.cores, "*"))) or "nothing"))
             shutil.copy(got, c)
@@ -130,7 +131,7 @@ def main():
             z.write(os.path.join(ROOT, "plugin", f), "plugins/" + f)
         z.write(os.path.join(ROOT, "trouting_kicad.py"), "plugins/trouting_kicad.py")
         for f in sorted(os.listdir(os.path.join(ROOT, "trouting"))):
-            if f.endswith((".py", ".c")):
+            if f.endswith((".py", ".c", ".h", ".cl")):
                 z.write(os.path.join(ROOT, "trouting", f), "plugins/trouting/" + f)
         for c in cores:
             z.write(c, "plugins/trouting/prebuilt/" + os.path.basename(c))
