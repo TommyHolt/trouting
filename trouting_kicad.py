@@ -17,6 +17,7 @@ apply: adds the routed tracks and vias, refills the pours, saves to out.
        left them out (KiCad can add teardrops again: Edit > Edit Teardrops).
 """
 import json
+import os
 import sys
 
 import pcbnew
@@ -65,6 +66,39 @@ def local_clearance(item):
     if hasattr(c, "has_value"):
         c = c.value() if c.has_value() else 0
     return mm(c) if c else None
+
+
+def project_rules(pcb_path):
+    """The board's custom rules (.kicad_dru text, or None) and its net classes from
+    the .kicad_pro: {name: {"clearance", "width", "via_d", "via_drill"}} (mm)."""
+    base = os.path.splitext(pcb_path)[0] if pcb_path else None
+    dru, classes = None, {}
+    if base and os.path.exists(base + ".kicad_dru"):
+        try:
+            with open(base + ".kicad_dru", encoding="utf-8") as fh:
+                dru = fh.read()
+        except OSError:
+            pass
+    if base and os.path.exists(base + ".kicad_pro"):
+        try:
+            with open(base + ".kicad_pro", encoding="utf-8") as fh:
+                for c in json.load(fh)["net_settings"]["classes"]:
+                    classes[c["name"]] = {k: round(float(c[j]), 5) for k, j in
+                                          (("clearance", "clearance"), ("width", "track_width"),
+                                           ("via_d", "via_diameter"), ("via_drill", "via_drill")) if c.get(j)}
+        except Exception:
+            pass
+    return dru, classes
+
+
+PAD_TYPE = {}                   # pcbnew's pad attribute -> the name rules use
+
+
+def pad_type(p):
+    if not PAD_TYPE:
+        PAD_TYPE.update({pcbnew.PAD_ATTRIB_PTH: "Through-hole", pcbnew.PAD_ATTRIB_SMD: "SMD",
+                         pcbnew.PAD_ATTRIB_CONN: "Edge connector", pcbnew.PAD_ATTRIB_NPTH: "NPTH, mechanical"})
+    return PAD_TYPE.get(p.GetAttribute(), "SMD")
 
 
 def add_copper_drawing(board, g, cu, d, ref):
@@ -199,7 +233,9 @@ def dump(board, path, rip_up):
                 # DRC keeps the pad's clearance from: it goes on as a net-less pad
             npth = p.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH
             e = {"ref": ref, "num": p.GetNumber(), "net": "" if npth else p.GetNetname(),
-                 "at": pt(p.GetPosition()), "shapes": {},
+                 "at": pt(p.GetPosition()), "shapes": {}, "pad_type": pad_type(p),
+                 # its own clearance (or its footprint's): for custom rules, which it beats
+                 "override": local_clearance(p) or local_clearance(f),
                  # how pours join it: -1 as the zone says, 0 not, 1 thermal, 2 solid, 3 thermal if PTH
                  "zone_connection": int(p.GetLocalZoneConnection()) if hasattr(p, "GetLocalZoneConnection") else -1,
                  "rot": round(p.GetOrientationDegrees(), 3),
@@ -297,6 +333,7 @@ def dump(board, path, rip_up):
     # stable order, so a run repeats exactly
     d["pads"].sort(key=lambda e: (e["ref"], e["num"], e["at"]))
     d["footprints"].sort(key=lambda e: e["ref"])
+    d["dru"], d["netclasses"] = project_rules(board.GetFileName())
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(d, fh)
     say("dumped %d copper layers, %d footprints, %d pads, %d nets, %d tracks, %d vias%s"
@@ -369,7 +406,6 @@ def apply_routes(board, r, rip_up):
 
 
 if __name__ == "__main__":
-    import os
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     rip = "--rip-up" in sys.argv
     b = pcbnew.LoadBoard(args[1])

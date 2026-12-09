@@ -303,6 +303,14 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
         sizes = sorted({v for _, v in _BOARD.fanout_via.values()})
         log("  %d nets on fine-pitch pins take the board's smaller via size (%s)"
             % (len(_BOARD.fanout_via), ", ".join("%g/%g mm" % s for s in sizes)))
+    R = _BOARD.rules
+    if R:
+        log("  custom rules: %d read from the .kicad_dru" % len(R.rules))
+    for note in _BOARD.rule_notes:
+        log("  " + note)
+    if R and R.unknown_rules:
+        log("  rules whose condition Trouting can't evaluate, taken as applying where that is stricter: "
+            + ", ".join(sorted(R.unknown_rules)))
     setups = portfolio(tries, plane_cost)
     from .parallel import pmap
     results, stopped, least, not_before = [], 0, None, 0.0

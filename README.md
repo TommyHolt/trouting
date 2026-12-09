@@ -25,9 +25,12 @@ a ground pour**, QFNs, an ESP32 module, fine-pitch connectors.
   zones, so it knows which bits of pour will be cut off, and stitches those
   too. Thermal reliefs are checked the way KiCad's DRC checks them.
 - **Your board's rules.** Clearances, track widths and via sizes come from
-  the board's net classes (`.kicad_pro`). Custom rules (`.kicad_dru`) are not
-  read yet, but KiCad's DRC checks them after routing. Power nets keep their
-  width where it fits and narrow only where it doesn't, and you are told where.
+  the board's net classes (`.kicad_pro`) and its custom rules (`.kicad_dru`):
+  clearance, hole and edge clearance, hole to hole, track width and via size,
+  matched the way KiCad's DRC matches them. A condition Trouting can't
+  evaluate (such as `intersectsArea`) is taken as applying where that is the
+  stricter choice, and you are told which. Power nets keep their width where
+  it fits and narrow only where it doesn't, and you are told where.
 - **Checked by KiCad.** After routing, KiCad's DRC runs on the result and
   Trouting reports any violation that wasn't there before.
 - **Native to KiCad.** No Java and no Specctra DSN/SES export and import. It
@@ -246,6 +249,7 @@ Bug reports with a board attached are the most useful thing you can send.
 | `trouting_kicad.py` | The only part that needs KiCad's Python (pcbnew), for KiCad 9 and 10. `dump` reads a board into JSON; `apply` writes the tracks and vias back and refills the zones. |
 | `trouting_kicad_ipc.py` | The same for KiCad 11, through its IPC API (kicad-python). |
 | `trouting/board.py` | The board as a grid at 0.05 mm: exact distance to fixed copper, board edge, keepouts and holes; the pads each net must join. |
+| `trouting/rules.py` | Custom rules (`.kicad_dru`): reads them and evaluates their conditions as KiCad's DRC does, for each pair of items. |
 | `trouting/core.c` | A* search and the occupancy bookkeeping, in C. |
 | `trouting/router.py` | The negotiated-congestion rounds, GND stitching, the pour model, thermal checks, and rip-up and repair. |
 | `trouting/cli.py` | The command: runs the setups in parallel, applies the best, runs DRC before and after. |
@@ -267,6 +271,8 @@ test/bench.sh mine other          # just these (test/boards/mine.kicad_pcb, ...)
 test/run.sh mine via_cost=8.0     # one setup, in-process (PNG of the result), then KiCad's DRC
 python3 test/t_suggest.py mine scan          # turn each part, list the turns that stop it routing
 python3 test/t_suggest.py mine fix U2:270    # break it so, then see what the suggestions find
+python3 test/t_rules.py           # the custom-rules engine against KiCad's semantics
+python3 test/t_rules.py --route   # also route the demo under test/rules/demo.kicad_dru, DRC after
 ```
 
 ## License

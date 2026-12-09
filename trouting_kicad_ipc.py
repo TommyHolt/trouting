@@ -719,8 +719,11 @@ def dump_board(k, board, path, rip_up, pro_path=None):
                 h["clearance"] = c
             d["holes"].append(h)
         zs = ps.zone_settings
+        ov = own_override(p, f)
         e = {"ref": ref, "num": p.number, "net": "" if npth else (p.net.name if p.net else ""),
-             "at": pt(p.position), "shapes": {},
+             "at": pt(p.position), "shapes": {}, "pad_type": PAD_TYPE.get(p.pad_type, "SMD"),
+             # its own clearance (or its footprint's): for custom rules, which it beats
+             "override": ov if ov else None,
              "zone_connection": ZCONN.get(zs.zone_connection, -1) if zs else -1,
              "rot": round(ps.angle.degrees, 3),
              "spoke_angle": round(zs.thermal_spokes.angle.degrees, 3) if zs else 90.0}
@@ -837,11 +840,39 @@ def dump_board(k, board, path, rip_up, pro_path=None):
 
     d["pads"].sort(key=lambda e: (e["ref"], e["num"], e["at"]))
     d["footprints"].sort(key=lambda e: e["ref"])
+    d["dru"], d["netclasses"] = project_rules(pro_path or _project_file(board))
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(d, fh)
     say("dumped %d copper layers, %d footprints, %d pads, %d nets, %d tracks, %d vias%s"
         % (len(names), len(d["footprints"]), len(d["pads"]), len(d["nets"]),
            len(d["tracks"]), len(d["vias"]), " (NO board outline, using bounding box)" if d.get("outline_missing") else ""))
+
+
+def project_rules(pro_path):
+    """The board's custom rules (.kicad_dru text, or None) and its net classes from
+    the .kicad_pro: {name: {"clearance", "width", "via_d", "via_drill"}} (mm)."""
+    base = os.path.splitext(pro_path)[0] if pro_path else None
+    dru, classes = None, {}
+    if base and os.path.exists(base + ".kicad_dru"):
+        try:
+            with open(base + ".kicad_dru", encoding="utf-8") as fh:
+                dru = fh.read()
+        except OSError:
+            pass
+    if base and os.path.exists(base + ".kicad_pro"):
+        try:
+            with open(base + ".kicad_pro", encoding="utf-8") as fh:
+                for c in json.load(fh)["net_settings"]["classes"]:
+                    classes[c["name"]] = {k: round(float(c[j]), 5) for k, j in
+                                          (("clearance", "clearance"), ("width", "track_width"),
+                                           ("via_d", "via_diameter"), ("via_drill", "via_drill")) if c.get(j)}
+        except Exception:
+            pass
+    return dru, classes
+
+
+PAD_TYPE = {bt.PadType.Value("PT_PTH"): "Through-hole", bt.PadType.Value("PT_SMD"): "SMD",
+            bt.PadType.Value("PT_EDGE_CONNECTOR"): "Edge connector", NPTH: "NPTH, mechanical"}
 
 
 def own_override(p, f):

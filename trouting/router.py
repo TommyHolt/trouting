@@ -85,6 +85,10 @@ class Router:
                     return x, near
             return None, False
         necks = [neck(r["width"]) for r in rules]
+        # (not under a net's own minimum width, which custom rules may set)
+        necks = [(x, near) if x is None or x >= r.get("min_width", 0.0) - 1e-9 else
+                 (max(x, r["min_width"]), near) if max(x, r["min_width"]) < r["width"] - 1e-6 else (None, False)
+                 for (x, near), r in zip(necks, rules)]
         self.neck_w = [x for x, _ in necks]
         # a net that would narrow only to get out from between fine-pitch pins: only
         # if a pad of it is boxed in for the full width, and only near those pads
@@ -102,25 +106,27 @@ class Router:
         # shape classes: each distinct (track width, clearance) and (via size, drill,
         # clearance). A net stamps, for each class, how close that shape's centre may
         # come to its copper, so "may a shape of class k go here" is one lookup.
+        # (a shape's clearance class is the net's: with custom rules, the clearance
+        # between two depends on both classes and on track or via)
         hole_clr = b.hole_clr
-        h2h = b.d["rules"].get("hole_to_hole") or 0.25
+        h2h = b.h2h
         tcls = set()
         for n, r in enumerate(rules):
-            tcls.add((r["width"], r["clearance"]))
+            tcls.add((r["width"], b.cc[n]))
             if self.neck_w[n]:
-                tcls.add((self.neck_w[n], r["clearance"]))
-        self.tcls = sorted(tcls) or [(0.25, 0.2)]
-        self.vcls = sorted({(r["via_d"], r["via_drill"], r["clearance"]) for r in rules}) or [(0.6, 0.3, 0.2)]
+                tcls.add((self.neck_w[n], b.cc[n]))
+        self.tcls = sorted(tcls) or [(0.25, 0)]
+        self.vcls = sorted({(r["via_d"], r["via_drill"], b.cc[n]) for n, r in enumerate(rules)}) or [(0.6, 0.3, 0)]
         T = len(self.tcls)
         self.K = T + len(self.vcls)
-        # (kind, half size, drill radius, clearance) of each class
+        # (kind, half size, drill radius, clearance class) of each class
         shapes = [("t", w / 2, 0.0, c) for w, c in self.tcls] + [("v", d / 2, dr / 2, c) for d, dr, c in self.vcls]
 
         def reach(a, k):
             """Closest two shapes' centres may be: a (one of the net's) and class k."""
             ka, ha, ra, ca = a
             kb, hb, rb, cb = shapes[k]
-            d = ha + hb + max(ca, cb)                       # copper to copper
+            d = ha + hb + b.pair_clr(ca, ka, cb, kb)        # copper to copper
             if ka == "v":
                 d = max(d, ra + hole_clr + hb)              # its hole to the other's copper
             if kb == "v":
@@ -130,7 +136,7 @@ class Router:
             return (d + MARGIN) / res
         self.per = []
         for n, r in enumerate(rules):
-            c = r["clearance"]
+            c = b.cc[n]
             w2 = self.neck_w[n] or r["width"]
             tw, tn = ("t", r["width"] / 2, 0.0, c), ("t", w2 / 2, 0.0, c)
             vs = ("v", r["via_d"] / 2, r["via_drill"] / 2, c)
@@ -140,7 +146,7 @@ class Router:
                 # (the static arrays have the clearance taken off already; a drill
                 # keeps the hole clearance, of which the copper clearance is taken off)
                 "thr": r["width"] / 2 + MARGIN, "thr2": w2 / 2 + MARGIN,
-                "vthr": max(r["via_d"] / 2, r["via_drill"] / 2 + hole_clr - c) + MARGIN,
+                "vthr": max(r["via_d"] / 2, r["via_drill"] / 2 + hole_clr - b.cbase[c]) + MARGIN,
                 "rt": [reach(tw, k) for k in range(self.K)], "rt2": [reach(tn, k) for k in range(self.K)],
                 "rv": [reach(vs, k) for k in range(self.K)],
             })
@@ -1454,16 +1460,24 @@ class Router:
         obst = {}                          # layer: [(shape, net, clearance, fixed)]
         for l, g, m, c, fixed in b.items:
             obst.setdefault(l, []).append((g, m, c, fixed))
+        C = len(b.clrs)
+
+        def routed(m, kind):
+            """A routed track's or via's clearance: with custom rules, per class of the
+            piece's net, as between a track and it."""
+            if not b.rules:
+                return b.net_clr(m)
+            return [b.pair_clr(ci, "t", b.cc[m], kind) for ci in range(C)]
         for t in tracks:
             l = b.li[t["layer"]]
             obst.setdefault(l, []).append((shapely.LineString([t["a"], t["b"]]).buffer(t["w"] / 2),
-                                           b.ni[t["net"]], b.net_clr(b.ni[t["net"]]), False))
+                                           b.ni[t["net"]], routed(b.ni[t["net"]], "t"), False))
         for v in vias:
             g = shapely.Point(v["at"]).buffer(v["d"] / 2)
             # its hole too: with a narrow ring, the hole clearance reaches further than the copper's
             hole = shapely.Point(v["at"]).buffer(v["drill"] / 2) if v.get("drill") else None
             for l in range(b.L):
-                obst.setdefault(l, []).append((g, b.ni[v["net"]], b.net_clr(b.ni[v["net"]]), False))
+                obst.setdefault(l, []).append((g, b.ni[v["net"]], routed(b.ni[v["net"]], "v"), False))
                 if hole is not None:
                     obst[l].append((hole, b.ni[v["net"]], b.hole_clr, True))
         trees = {l: shapely.STRtree([o[0] for o in os_]) for l, os_ in obst.items()}
@@ -1479,7 +1493,8 @@ class Router:
         for m in b.d.get("mask_openings", []):
             ln = b.layers[0] if m["side"] == "F" else b.layers[-1]
             mask.setdefault(b.li[ln], []).append(shape_of(m))
-        reach = max([o[2] for os_ in obst.values() for o in os_] + [b.net_clr(c[0]) for c in cands]) + 0.05
+        reach = max([max(o[2]) if isinstance(o[2], list) else o[2] for os_ in obst.values() for o in os_] +
+                    [b.net_clr(c[0]) for c in cands]) + 0.05
         edge = b.outline.boundary
         min_track = b.d["rules"].get("min_track") or 0.0
         def fits(n, l, piece):
@@ -1489,16 +1504,16 @@ class Router:
                 return False
             if not b.outline.contains(piece) or piece.distance(edge) < b.edge_clr + 0.005:
                 return False
-            cn = b.net_clr(n)
+            cn, ci = b.net_clr(n), b.cc[n]
             near = [obst[l][i] for i in trees[l].query(piece.buffer(reach))] if l in trees else []
-            near += [(g, m, b.net_clr(m), False) for m, ll, g in ok if ll == l]
-            return not any(m != n and piece.distance(g) < (c if fixed else max(c, cn)) + 0.005
-                           for g, m, c, fixed in near)
+            near += [(g, m, routed(m, "t"), False) for m, ll, g in ok if ll == l]
+            return not any(m != n and piece.distance(g) < (c[ci] if isinstance(c, list) else c if fixed else max(c, cn))
+                           + 0.005 for g, m, c, fixed in near)
 
         for n, ways in cands:
             t = ways[0][0]
             l = b.li[t["layer"]]
-            if t["w"] < min_track - 1e-6:          # under the board's own minimum: no more of it
+            if t["w"] < max(min_track, b.net_rule[n].get("min_width", 0.0)) - 1e-6:   # under the minimum: no more of it
                 continue
             for ts in ways:                        # the designer's way, else straight there
                 piece = shapely.LineString([t["a"]] + [x["b"] for x in ts]).buffer(t["w"] / 2)
