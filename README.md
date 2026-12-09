@@ -25,17 +25,19 @@ a ground pour**, QFNs, an ESP32 module, fine-pitch connectors.
   zones, so it knows which bits of pour will be cut off, and stitches those
   too. Thermal reliefs are checked the way KiCad's DRC checks them.
 - **Your board's rules.** Clearances, track widths and via sizes come from
-  the board's net classes (`.kicad_pro`) and custom rules (`.kicad_dru`).
-  Power nets keep their width where it fits and narrow only where it doesn't,
-  and you are told where.
+  the board's net classes (`.kicad_pro`). Custom rules (`.kicad_dru`) are not
+  read yet, but KiCad's DRC checks them after routing. Power nets keep their
+  width where it fits and narrow only where it doesn't, and you are told where.
 - **Checked by KiCad.** After routing, KiCad's DRC runs on the result and
   Trouting reports any violation that wasn't there before.
 - **Native to KiCad.** No Java and no Specctra DSN/SES export and import. It
-  reads and writes the `.kicad_pcb` through KiCad's own Python module.
+  reads and writes the `.kicad_pcb` through KiCad's own Python module (KiCad 9
+  and 10) or KiCad's IPC API (KiCad 11).
 
 Status: young but working. On the public [PCBWorld](https://github.com/LGAI-Research/PCBWorld)
 benchmark it routes all 119 boards fully connected and free of DRC errors (see Results). It runs
-on Linux, Windows and macOS with KiCad 9 and 10.
+on Linux, Windows and macOS with KiCad 9 and 10, and from the command line with KiCad 11's nightly
+builds (see KiCad 11 below).
 
 ## In KiCad: the plugin
 
@@ -74,6 +76,19 @@ machine into swap. It takes as long as it needs; `--max-minutes M`
 stops it after M minutes, when each setup keeps its best try and the nets it
 couldn't route are listed.
 
+### KiCad 11
+
+KiCad 11, due in early 2027, drops the Python module the plugin above is built on. A
+second package, made for KiCad 11's plugin API, is ready and tested on its nightly
+builds, and will be in the releases when KiCad 11 is out. From a checkout,
+`python3 tools/make_pcm.py` builds it too, as `dist/trouting-…-kicad11-pcm.zip`.
+It does what the plugin above does: route, cancel, the suggested moves, Ctrl+Z,
+with windows of its own (tkinter) in place of KiCad's. It reads a board as the KiCad 9
+and 10 plugin does, and on 51 test boards gives the same routes. GitHub Actions test it on
+KiCad's newest nightly builds for Linux, Windows and macOS, on every change and every
+week: the command line, and the plugin's route, move, route again, up to KiCad's DRC.
+Its windows are tested on a Mac; a click-through in KiCad 11's editor is still to come.
+
 ## From the command line
 
 You need:
@@ -85,6 +100,13 @@ You need:
   KiCad in Applications: Trouting finds the Python inside `KiCad.app` (or set
   `KICAD_PYTHON`).
 - **Python 3.9 or newer** with numpy, scipy, shapely and Pillow.
+- **For KiCad 11** (its nightly builds call themselves 10.99) also
+  `pip install kicad-python`: KiCad 11 has no Python module of its own, and
+  Trouting talks to it through its API instead, using `kicad-cli api-server`.
+  Trouting picks it when it is the newest KiCad installed. If its `kicad-cli`
+  isn't on the PATH or in the usual place (Linux nightlies install
+  `kicad-cli-nightly`), set `KICAD_CLI` to it. `TROUTING_KICAD=pcbnew` or `=ipc`
+  overrides the choice.
 - **A C compiler**, for the search core, a small C file compiled the first time
   it runs. On Linux, gcc. On macOS, clang (`xcode-select --install`). On
   Windows, either gcc from MinGW-w64, or no compiler: copy
@@ -221,7 +243,8 @@ Bug reports with a board attached are the most useful thing you can send.
 
 | file | what it does |
 |---|---|
-| `trouting_kicad.py` | The only part that needs KiCad's Python (pcbnew). `dump` reads a board into JSON; `apply` writes the tracks and vias back and refills the zones. |
+| `trouting_kicad.py` | The only part that needs KiCad's Python (pcbnew), for KiCad 9 and 10. `dump` reads a board into JSON; `apply` writes the tracks and vias back and refills the zones. |
+| `trouting_kicad_ipc.py` | The same for KiCad 11, through its IPC API (kicad-python). |
 | `trouting/board.py` | The board as a grid at 0.05 mm: exact distance to fixed copper, board edge, keepouts and holes; the pads each net must join. |
 | `trouting/core.c` | A* search and the occupancy bookkeeping, in C. |
 | `trouting/router.py` | The negotiated-congestion rounds, GND stitching, the pour model, thermal checks, and rip-up and repair. |
@@ -229,6 +252,7 @@ Bug reports with a board attached are the most useful thing you can send.
 | `trouting/suggest.py` | Placement suggestions: moves near the trouble, screened by the ratsnest, checked by routing. |
 | `trouting/parallel.py` | The worker processes: fork and pipes on Linux (KiCad's snap doesn't allow the semaphores `multiprocessing` needs), a spawn pool on Windows and macOS. |
 | `trouting/job.py`, `plugin/` | The KiCad plugin: the dialogs, and the router run as a job of its own. |
+| `plugin_ipc/` | The KiCad 11 plugin, the same with tkinter windows. |
 
 ## Developing
 
