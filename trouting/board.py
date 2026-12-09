@@ -332,7 +332,12 @@ class Board:
                             r = self.pour_region(n, l)
                             if not r.is_empty:
                                 self.side_pours[(n, l)] = r
-        self.plane_layers = {l for l, _ in self.planes.values()}
+        # the layers a track costs plane_layer_cost on: the planes' layers, or the ones
+        # named on the command line (--plane-layers), which change nothing else
+        if "plane_layers" in self.d:
+            self.plane_layers = {self.li[ln] for ln in self.d["plane_layers"]}
+        else:
+            self.plane_layers = {l for l, _ in self.planes.values()}
 
     # ---- what has to be connected ----
     def build_terminals(self):

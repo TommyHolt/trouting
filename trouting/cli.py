@@ -6,6 +6,8 @@ examples:
   trouting board.kicad_pcb --keep-tracks        keep the existing tracks, route the rest
   trouting board.kicad_pcb --png routed.png     also draw the result
   trouting board.kicad_pcb --plane-cost 1000    keep signal tracks off the plane layers where it can
+  trouting board.kicad_pcb --plane-cost 1000 --plane-layers In1.Cu,In2.Cu
+                                                the same, with the plane layers named
 
 Close the board in KiCad first (or reload it after). Several router setups run
 at once and the best result is kept: fewest unrouted connections, then fewest
@@ -311,6 +313,10 @@ def main(argv=None):
                     help="what a track on a plane layer costs, against 1 on a signal layer, in every "
                          "setup (default: 1.0 to 2.5, by setup). A high cost such as 1000 keeps "
                          "the planes whole: a net goes there only when it has no other way")
+    ap.add_argument("--plane-layers", metavar="L1,L2",
+                    help="the plane layers, by name, for --plane-cost and the setups' plane costs "
+                         "(default: for each net poured over a quarter of the board, the lowest "
+                         "layer where its pour is near its biggest). Empty: no plane layers")
     ap.add_argument("--no-suggest", action="store_true",
                     help="if the board doesn't route fully, don't look for parts to move or rotate")
     ap.add_argument("--png", metavar="FILE",
@@ -338,6 +344,18 @@ def main(argv=None):
         log("reading %s" % os.path.basename(src))
         for l in run_kicad(py, ["dump", w_src, j] + rip):
             log("  " + l)
+        if a.plane_layers is not None:
+            with open(j, encoding="utf-8") as fh:
+                d = json.load(fh)
+            names = [n.strip() for n in a.plane_layers.split(",") if n.strip()]
+            bad = [n for n in names if n not in d["layers"]]
+            if bad:
+                sys.exit("trouting: --plane-layers: no copper layer %s on this board (it has %s)"
+                         % (", ".join(bad), ", ".join(d["layers"])))
+            d["plane_layers"] = names
+            with open(j, "w", encoding="utf-8") as fh:
+                json.dump(d, fh)
+            log("  plane layers: %s" % (", ".join(names) or "none"))
         before, before_unc = drc(cli, w_src, work, "before")
 
         best = route_portfolio(j, a.tries, a.jobs, log, work if a.png else None,
