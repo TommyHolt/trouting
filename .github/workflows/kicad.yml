@@ -66,7 +66,7 @@ jobs:
           & "$bin\python.exe" -c "import sys, pcbnew; print(sys.version); print('pcbnew', pcbnew.Version())"
 
       - name: Unpack the plugin as KiCad would
-        run: Expand-Archive (Get-ChildItem dist\*.zip).FullName "$env:RUNNER_TEMP\pcm"
+        run: Expand-Archive (Get-ChildItem dist\*.zip | Where-Object Name -notmatch 'kicad11').FullName "$env:RUNNER_TEMP\pcm"
 
       - name: First run - install numpy, scipy, shapely with KiCad's pip
         run: |
@@ -148,7 +148,7 @@ jobs:
           "$KPY" -m pip --version && echo "(this AppImage has pip)" || echo "no pip, as expected"
 
       - name: Unpack the plugin as KiCad would
-        run: unzip -q dist/*.zip -d "$RUNNER_TEMP/pcm"
+        run: unzip -q "$(ls dist/*.zip | grep -v kicad11)" -d "$RUNNER_TEMP/pcm"
 
       - name: First run - install numpy, scipy, shapely (no pip there)
         run: |
@@ -204,7 +204,7 @@ jobs:
           "$py" -c "import sys, pcbnew; print(sys.version); print('pcbnew', pcbnew.Version())"
 
       - name: Unpack the plugin as KiCad would
-        run: unzip -q dist/*.zip -d "$RUNNER_TEMP/pcm"
+        run: unzip -q "$(ls dist/*.zip | grep -v kicad11)" -d "$RUNNER_TEMP/pcm"
 
       - name: First run - install numpy, scipy, shapely with KiCad's pip
         run: |
