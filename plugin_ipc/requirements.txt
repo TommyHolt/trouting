@@ -1,0 +1,4 @@
+kicad-python>=0.9.3
+numpy
+scipy
+shapely>=2

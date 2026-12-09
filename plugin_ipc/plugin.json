@@ -1,0 +1,21 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.github.tommyholt.trouting",
+  "name": "Trouting",
+  "description": "Autorouter: routes every net at once and suggests parts to move when a board won't route.",
+  "runtime": {
+    "type": "python"
+  },
+  "actions": [
+    {
+      "identifier": "route",
+      "name": "Trouting: route the board",
+      "description": "Route every net of the board at once (negotiated congestion), stitch GND to its pour, and suggest parts to move or rotate when it can't route as placed.",
+      "show-button": true,
+      "scopes": ["pcb"],
+      "entrypoint": "trouting_action.py",
+      "icons-light": ["icon-24.png", "icon-48.png"],
+      "icons-dark": ["icon-24.png", "icon-48.png"]
+    }
+  ]
+}

@@ -1,9 +1,14 @@
-"""Build the KiCad Plugin and Content Manager package: dist/trouting-<version>-pcm.zip
+"""Build the KiCad Plugin and Content Manager packages:
+dist/trouting-<version>-pcm.zip (KiCad 9 and 10: a SWIG plugin) and
+dist/trouting-<version>-kicad11-pcm.zip (KiCad 11 on: an IPC API plugin).
 
     python3 tools/make_pcm.py [--cores DIR]
     python3 tools/make_pcm.py --mac-cores-to DIR      (on a Mac: only build its cores)
 
-Install it in KiCad: Plugin and Content Manager > Install from File.
+Install one in KiCad: Plugin and Content Manager > Install from File.
+KiCad 11 takes no SWIG plugins, and the KiCad 11 package says it needs KiCad 10.99
+(11's nightly) or later, so each KiCad picks its own from a listing that has
+both. They need different version numbers there: --ipc-version.
 The zip holds the plugin, the router, prebuilt cores (KiCad's own Python has no
 C compiler to build one with), and the PCM metadata.
 - Linux: built with gcc.
@@ -46,6 +51,13 @@ META = {
     "tags": ["routing", "autorouter", "pcb"],
     "versions": [{"version": __version__, "status": "testing", "kicad_version": "9.0", "platforms": []}],
 }
+FULL_IPC = (
+    "Trouting (short for Tommy's routing) routes the open board from the PCB editor. It routes every "
+    "net at once with negotiated congestion, stitches GND into its pour with short tracks and vias, "
+    "uses the board's own net classes and rules, and puts the result in the open board (Ctrl+Z undoes it). "
+    "When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
+    "checked by routing the board with it.\n\nKiCad installs numpy, scipy, shapely and kicad-python into "
+    "the plugin's own Python environment. %s.")
 
 
 FLAGS = ["-O3", "-shared", "-Wall"]       # portable: no -march=native, it runs on other people's CPUs
@@ -85,6 +97,8 @@ def main():
     ap = argparse.ArgumentParser(description="build the KiCad PCM zip")
     ap.add_argument("--cores", help="folder with prebuilt macOS cores (core-<hash>-darwin-<arch>.dylib)")
     ap.add_argument("--mac-cores-to", metavar="DIR", help="on a Mac: build just its cores, into DIR")
+    ap.add_argument("--ipc-version", default=__version__,
+                    help="the KiCad 11 package's version number (default: %(default)s)")
     a = ap.parse_args()
     src = os.path.join(ROOT, "trouting", "core.c")
     data = b"".join(open(os.path.join(ROOT, "trouting", f), "rb").read() for f in ("core.c", "gpu.h"))
@@ -130,6 +144,24 @@ def main():
         for f in ("__init__.py", "trouting_plugin.py", "trouting_wheels.py", "icon.png"):
             z.write(os.path.join(ROOT, "plugin", f), "plugins/" + f)
         z.write(os.path.join(ROOT, "trouting_kicad.py"), "plugins/trouting_kicad.py")
+        for f in sorted(os.listdir(os.path.join(ROOT, "trouting"))):
+            if f.endswith((".py", ".c", ".h", ".cl")):
+                z.write(os.path.join(ROOT, "trouting", f), "plugins/trouting/" + f)
+        for c in cores:
+            z.write(c, "plugins/trouting/prebuilt/" + os.path.basename(c))
+    print("wrote %s (%d kB), cores for %s" % (out, os.path.getsize(out) // 1024, names))
+
+    # KiCad 11 on: the IPC plugin (KiCad makes its Python environment from requirements.txt)
+    meta = json.loads(json.dumps(META))
+    meta["description_full"] = FULL_IPC % names
+    meta["versions"][0].update(version=a.ipc_version, kicad_version="10.99", runtime="ipc", platforms=platforms)
+    out = os.path.join(ROOT, "dist", "trouting-%s-kicad11-pcm.zip" % a.ipc_version)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("metadata.json", json.dumps(meta, indent=2))
+        z.write(os.path.join(ROOT, "plugin", "icon-64.png"), "resources/icon.png")
+        for f in ("plugin.json", "requirements.txt", "trouting_action.py", "icon-24.png", "icon-48.png"):
+            z.write(os.path.join(ROOT, "plugin_ipc", f), "plugins/" + f)
+        z.write(os.path.join(ROOT, "trouting_kicad_ipc.py"), "plugins/trouting_kicad_ipc.py")
         for f in sorted(os.listdir(os.path.join(ROOT, "trouting"))):
             if f.endswith((".py", ".c", ".h", ".cl")):
                 z.write(os.path.join(ROOT, "trouting", f), "plugins/trouting/" + f)

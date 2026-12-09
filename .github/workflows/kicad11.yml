@@ -1,0 +1,187 @@
+# Trouting on KiCad 11's nightly builds (10.99): the IPC API port, apart from the release
+# workflow (kicad.yml) so a broken nightly never holds up a release. The command line routes
+# the demo through KiCad's headless API server; the KiCad 11 plugin's pipeline (route,
+# suggest, move, route again) runs on the stuck demo without its windows; KiCad's DRC checks.
+name: kicad11
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["**.md", "docs/**"]
+  schedule:
+    - cron: "17 5 * * 1"           # Mondays: KiCad's nightly moves on without us
+  workflow_dispatch:
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - run: python3 tools/make_pcm.py        # Linux and Windows cores (macOS builds its own with clang)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcm11
+          path: dist/*kicad11*.zip
+
+  linux:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pcm11
+          path: dist
+      - name: Install KiCad nightly (PPA)
+        run: |
+          sudo add-apt-repository -y ppa:kicad/kicad-dev-nightly
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends kicad-nightly
+          cli=$(ls /usr/bin/kicad-cli-nightly /usr/lib/kicad-nightly/bin/kicad-cli 2>/dev/null | head -1)
+          "$cli" version
+          echo "KICAD_CLI=$cli" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The plugin's Python environment, as KiCad makes it
+        run: |
+          unzip -q dist/*.zip -d "$RUNNER_TEMP/pcm"
+          python -m pip install -q -r "$RUNNER_TEMP/pcm/plugins/requirements.txt" Pillow
+      - name: Command line - the demo, through the API server
+        run: |
+          python trouting.py examples/demo/demo.kicad_pcb -o "$RUNNER_TEMP/demo-out.kicad_pcb" --no-suggest | tee "$RUNNER_TEMP/cli.log"
+          test "${PIPESTATUS[0]}" = 0
+          grep -q "KiCad DRC: 0 unconnected pads" "$RUNNER_TEMP/cli.log"
+      - name: Plugin pipeline on the stuck demo - route, suggest, move, route again
+        run: |
+          out="$RUNNER_TEMP/stuck-out.kicad_pcb"
+          TROUTING_PLUGIN_DIR="$RUNNER_TEMP/pcm/plugins" python test/t_plugin_ipc.py examples/demo/stuck.kicad_pcb "$out" --kicad-cli "$KICAD_CLI" | tee "$RUNNER_TEMP/plugin.log"
+          test "${PIPESTATUS[0]}" = 0
+          grep -q "made the move" "$RUNNER_TEMP/plugin.log" || { echo "no suggested move was made"; exit 1; }
+          grep -q "All connections routed" "$RUNNER_TEMP/plugin.log" || { echo "not fully routed after the move"; exit 1; }
+          cp examples/demo/stuck.kicad_pro "$RUNNER_TEMP/stuck-out.kicad_pro"
+          "$KICAD_CLI" pcb drc -o "$RUNNER_TEMP/drc.txt" "$out"
+          grep Found "$RUNNER_TEMP/drc.txt"
+          grep -q "Found 0 unconnected pads" "$RUNNER_TEMP/drc.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-kicad-nightly
+          path: |
+            ${{ runner.temp }}/*.log
+            ${{ runner.temp }}/drc.txt
+            ${{ runner.temp }}/*-out.kicad_pcb
+
+  windows:
+    needs: package
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pcm11
+          path: dist
+      - name: Install KiCad nightly
+        run: |
+          $page = (Invoke-WebRequest -UseBasicParsing "https://downloads.kicad.org/kicad/windows/explore/nightlies").Content
+          $name = ([regex]::Matches($page, 'kicad-nightly-10\.99[0-9a-z.\-]*-x86_64\.exe') | ForEach-Object { $_.Value } | Sort-Object -Unique | Select-Object -Last 1)
+          Write-Output "installing $name"
+          curl.exe -sSL -o "$env:RUNNER_TEMP\kicad.exe" "https://downloads.kicad.org/kicad/windows/explore/nightlies/download/$name"
+          Start-Process -Wait -FilePath "$env:RUNNER_TEMP\kicad.exe" -ArgumentList "/S", "/allusers"
+          $cli = (Get-ChildItem "C:\Program Files\KiCad\*\bin\kicad-cli.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          & $cli version
+          "KICAD_CLI=$cli" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The plugin's Python environment, as KiCad makes it
+        run: |
+          Expand-Archive (Get-ChildItem dist\*.zip).FullName "$env:RUNNER_TEMP\pcm"
+          python -m pip install -q -r "$env:RUNNER_TEMP\pcm\plugins\requirements.txt" Pillow
+          # a checkout has no prebuilt core: use the package's (else it needs a C compiler)
+          New-Item -ItemType Directory -Force trouting\prebuilt | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\pcm\plugins\trouting\prebuilt\*.dll" trouting\prebuilt\
+      - name: Command line - the demo, through the API server
+        run: |
+          python trouting.py examples\demo\demo.kicad_pcb -o "$env:RUNNER_TEMP\demo-out.kicad_pcb" --no-suggest | Tee-Object -FilePath "$env:RUNNER_TEMP\cli.log"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Select-String -Quiet "KiCad DRC: 0 unconnected pads" "$env:RUNNER_TEMP\cli.log")) { exit 1 }
+      - name: Plugin pipeline on the stuck demo - route, suggest, move, route again
+        run: |
+          $env:TROUTING_PLUGIN_DIR = "$env:RUNNER_TEMP\pcm\plugins"
+          $out = "$env:RUNNER_TEMP\stuck-out.kicad_pcb"
+          python test\t_plugin_ipc.py examples\demo\stuck.kicad_pcb $out --kicad-cli "$env:KICAD_CLI" | Tee-Object -FilePath "$env:RUNNER_TEMP\plugin.log"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $log = Get-Content -Raw "$env:RUNNER_TEMP\plugin.log"
+          if ($log -notmatch "made the move") { Write-Error "no suggested move was made"; exit 1 }
+          if ($log -notmatch "All connections routed") { Write-Error "not fully routed after the move"; exit 1 }
+          Copy-Item examples\demo\stuck.kicad_pro "$env:RUNNER_TEMP\stuck-out.kicad_pro"
+          & "$env:KICAD_CLI" pcb drc -o "$env:RUNNER_TEMP\drc.txt" $out
+          Get-Content "$env:RUNNER_TEMP\drc.txt" | Select-String "Found"
+          if (-not (Select-String -Quiet "Found 0 unconnected pads" "$env:RUNNER_TEMP\drc.txt")) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-kicad-nightly
+          path: |
+            ${{ runner.temp }}/*.log
+            ${{ runner.temp }}/drc.txt
+            ${{ runner.temp }}/*-out.kicad_pcb
+
+  macos:
+    needs: package
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pcm11
+          path: dist
+      - name: Install KiCad nightly
+        run: |
+          name=$(curl -sSL https://downloads.kicad.org/kicad/macos/explore/nightlies | grep -o 'kicad-unified-universal-[0-9]*-[0-9]*-[0-9a-f]*\.dmg' | sort -u | tail -1)
+          echo "installing $name"
+          curl -sSL -o "$RUNNER_TEMP/kicad.dmg" "https://downloads.kicad.org/kicad/macos/explore/nightlies/download/$name"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/kicad.dmg" > /dev/null
+          ditto "$RUNNER_TEMP/dmg/KiCad" /Applications/KiCad
+          hdiutil detach -quiet "$RUNNER_TEMP/dmg"
+          cli=/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli
+          "$cli" version
+          echo "KICAD_CLI=$cli" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The plugin's Python environment, as KiCad makes it
+        run: |
+          unzip -q dist/*.zip -d "$RUNNER_TEMP/pcm"
+          python -m pip install -q -r "$RUNNER_TEMP/pcm/plugins/requirements.txt" Pillow
+      - name: Command line - the demo, through the API server (builds its core with clang)
+        run: |
+          python trouting.py examples/demo/demo.kicad_pcb -o "$RUNNER_TEMP/demo-out.kicad_pcb" --no-suggest | tee "$RUNNER_TEMP/cli.log"
+          test "${PIPESTATUS[0]}" = 0
+          grep -q "KiCad DRC: 0 unconnected pads" "$RUNNER_TEMP/cli.log"
+      - name: Plugin pipeline on the stuck demo - route, suggest, move, route again
+        run: |
+          out="$RUNNER_TEMP/stuck-out.kicad_pcb"
+          TROUTING_PLUGIN_DIR="$RUNNER_TEMP/pcm/plugins" python test/t_plugin_ipc.py examples/demo/stuck.kicad_pcb "$out" --kicad-cli "$KICAD_CLI" | tee "$RUNNER_TEMP/plugin.log"
+          test "${PIPESTATUS[0]}" = 0
+          grep -q "made the move" "$RUNNER_TEMP/plugin.log" || { echo "no suggested move was made"; exit 1; }
+          grep -q "All connections routed" "$RUNNER_TEMP/plugin.log" || { echo "not fully routed after the move"; exit 1; }
+          cp examples/demo/stuck.kicad_pro "$RUNNER_TEMP/stuck-out.kicad_pro"
+          "$KICAD_CLI" pcb drc -o "$RUNNER_TEMP/drc.txt" "$out"
+          grep Found "$RUNNER_TEMP/drc.txt"
+          grep -q "Found 0 unconnected pads" "$RUNNER_TEMP/drc.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-kicad-nightly
+          path: |
+            ${{ runner.temp }}/*.log
+            ${{ runner.temp }}/drc.txt
+            ${{ runner.temp }}/*-out.kicad_pcb

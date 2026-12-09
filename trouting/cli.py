@@ -28,6 +28,7 @@ from trouting import keep_awake
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KICAD_SIDE = os.path.join(HERE, "trouting_kicad.py")
+KICAD_SIDE_IPC = os.path.join(HERE, "trouting_kicad_ipc.py")          # KiCad 11 on: its IPC API
 
 # the portfolio: (via cost, plane layer cost); cheap vias first, they won most tests
 SETUPS = [(8.0, 2.5), (8.0, 1.5), (11.0, 2.5), (6.0, 2.5), (10.0, 1.5), (13.0, 2.5),
@@ -66,8 +67,57 @@ def installed_kicad():
     return exe, near if os.path.exists(near) else shutil.which("kicad-cli")
 
 
+def kicad_clis():
+    """The kicad-cli programs installed: $KICAD_CLI, the one on PATH, and those in the
+    usual install places (macOS KiCad.app, Windows Program Files)."""
+    import glob
+    found = [os.environ.get("KICAD_CLI"), shutil.which("kicad-cli")]
+    if sys.platform == "darwin":
+        for apps in ("/Applications", os.path.expanduser("~/Applications")):
+            found += glob.glob(os.path.join(apps, "KiCad*", "KiCad.app", "Contents", "MacOS", "kicad-cli"))
+    elif os.name == "nt":
+        for base in {os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramW6432", ""),
+                     os.path.expandvars(r"%LOCALAPPDATA%\Programs")}:
+            if base:
+                found += glob.glob(os.path.join(base, "KiCad", "*", "bin", "kicad-cli.exe"))
+    return list(dict.fromkeys(f for f in found if f and os.path.exists(f)))
+
+
+def cli_version(cli):
+    """(major, minor) of a kicad-cli, (0, 0) if it won't say."""
+    try:
+        r = subprocess.run([cli, "version"], capture_output=True, text=True, timeout=60)
+        m = re.search(r"(\d+)\.(\d+)", r.stdout)
+        return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    except (OSError, subprocess.SubprocessError):
+        return (0, 0)
+
+
+def ipc_kicad():
+    """kicad-cli of KiCad 11 or later (10.99 being its nightly), when that is the newest
+    KiCad here: it has no pcbnew module, Trouting talks to it through its IPC API.
+    TROUTING_KICAD=ipc or =pcbnew decides instead. None: use pcbnew."""
+    want = os.environ.get("TROUTING_KICAD", "").lower()
+    if want == "pcbnew":
+        return None
+    best = max(((cli_version(c), c) for c in kicad_clis()), default=((0, 0), None))
+    if want == "ipc" or best[0] >= (10, 99):
+        return best[1]
+    return None
+
+
 def kicad():
-    """How to run a script under KiCad's Python, a work dir it can see, and kicad-cli."""
+    """How to run a script under KiCad's Python, a work dir it can see, and kicad-cli.
+    KiCad 11 on: py is "ipc" (the script runs here, through KiCad's IPC API)."""
+    cli = ipc_kicad()
+    if cli:
+        try:
+            import kipy  # noqa: F401
+        except ImportError:
+            sys.exit("trouting: KiCad %d.%d talks to Trouting through its IPC API, which needs the Python "
+                     "package kicad-python here: %s -m pip install kicad-python"
+                     % (cli_version(cli) + (sys.executable,)))
+        return "ipc", tempfile.mkdtemp(prefix="trouting-"), cli
     try:
         subprocess.run([sys.executable, "-c", "import pcbnew"], check=True, capture_output=True)
         py = [sys.executable]
@@ -94,8 +144,10 @@ def kicad():
     return py, work, cli
 
 
-def run_kicad(py, args, timeout=600):
-    if py:
+def run_kicad(py, args, timeout=600, cli=None):
+    if py == "ipc":
+        cmd = [sys.executable, KICAD_SIDE_IPC] + args + (["--kicad-cli", cli] if cli else [])
+    elif py:
         cmd = py + [KICAD_SIDE] + args
     else:
         q = " ".join("'%s'" % a.replace("'", "'\\''") for a in [KICAD_SIDE] + args)
@@ -336,7 +388,7 @@ def main(argv=None):
         rip = [] if a.keep_tracks else ["--rip-up"]
         j = os.path.join(work, "board.json")
         log("reading %s" % os.path.basename(src))
-        for l in run_kicad(py, ["dump", w_src, j] + rip):
+        for l in run_kicad(py, ["dump", w_src, j] + rip, cli=cli):
             log("  " + l)
         before, before_unc = drc(cli, w_src, work, "before")
 
@@ -347,8 +399,12 @@ def main(argv=None):
             json.dump(best["out"], fh)
         w_out = os.path.join(work, "out.kicad_pcb")
         log("best: via cost %.1f, plane cost %.1f" % best["setup"])
-        for l in run_kicad(py, ["apply", w_src, routes, w_out] + rip):
+        for l in run_kicad(py, ["apply", w_src, routes, w_out] + rip, cli=cli):
             log("  " + l)
+        for ext in (".kicad_pro", ".kicad_dru"):        # the DRC after: by the board's own rules too
+            side, dst = os.path.join(work, "in" + ext), os.path.join(work, "out" + ext)
+            if os.path.exists(side) and not os.path.exists(dst):
+                shutil.copy(side, dst)
         after, after_unc = drc(cli, w_out, work, "after")
 
         if out == src:
