@@ -86,8 +86,9 @@ second package, made for KiCad 11's plugin API, is ready and tested on its night
 builds, and will be in the releases when KiCad 11 is out. From a checkout,
 `python3 tools/make_pcm.py` builds it too, as `dist/trouting-…-kicad11-pcm.zip`.
 It does what the plugin above does: route, cancel, the suggested moves, Ctrl+Z,
-with windows of its own (tkinter) in place of KiCad's. It reads a board as the KiCad 9
-and 10 plugin does, and on 51 test boards gives the same routes. GitHub Actions test it on
+with windows of its own (tkinter) in place of KiCad's. It reads all 51 test boards as the
+KiCad 9 and 10 plugin does, and 50 of them get the very same routes (on the last, only the
+point where a setup was stopped differs). GitHub Actions test it on
 KiCad's newest nightly builds for Linux, Windows and macOS, on every change and every
 week: the command line, and the plugin's route, move, route again, up to KiCad's DRC.
 Its windows are tested on a Mac; a click-through in KiCad 11's editor is still to come.
@@ -236,7 +237,12 @@ What it doesn't do yet:
 - **Big, dense boards can take hours.** A 4-layer board with 1151 pads and two fine-pitch chips
   still had 11 connections unrouted after 3 hours.
 - **Pours on nets other than the plane net** (a +3V3 pour, say) aren't
-  modelled, so they can be left with isolated copper.
+  modelled, so they can be left with isolated copper. So can a strip of the
+  plane net's own pour too narrow for a via: KiCad warns of it if the zone
+  keeps its islands.
+- **Some custom rules are left to KiCad's DRC:** `disallow`, zone connection
+  and thermal reliefs, length and skew, differential pairs and via counts.
+  Trouting doesn't route by them; KiCad's DRC still checks them after routing.
 - **Differential pairs and length matching** are not supported.
 - **Placement suggestions move one part at a time.** A board that needs two
   parts moved gets the move that helps most, and you run it again.
