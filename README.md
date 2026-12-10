@@ -47,7 +47,8 @@ builds (see KiCad 11 below).
 Trouting can run from KiCad's PCB editor: a toolbar button routes the open
 board, and Ctrl+Z takes the routes out again. When the board can't be routed
 as placed, the result window lists the suggested moves, and "Make this move
-and route again" does just that.
+and route again" does just that. Its options window also takes a plane layer cost
+and the plane layers, as `--plane-cost` and `--plane-layers` do (see below).
 
 To install it, download the `trouting-…-pcm.zip` from the
 [latest release](https://github.com/TommyHolt/trouting/releases/latest). In
