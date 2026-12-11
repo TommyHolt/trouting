@@ -153,9 +153,11 @@ class Child:
 
 
 # ---- the routing itself (no dialogs: the test drives this directly) ----
-def route_board(board, py, keep_tracks=False, suggest=True, tries=12, poll=lambda lines: True):
-    """Route `board` in place. Returns (result dict, new items), or (None, log lines) if
-    cancelled or failed."""
+def route_board(board, py, keep_tracks=False, suggest=True, tries=12, poll=lambda lines: True,
+                plane_cost=None, plane_layers=None):
+    """Route `board` in place. plane_cost, plane_layers: as trouting's --plane-cost and
+    --plane-layers (None: as without them). Returns (result dict, new items), or (None,
+    log lines) if cancelled or failed."""
     work = tempfile.mkdtemp(prefix="trouting-")
     try:
         bj, rj = os.path.join(work, "board.json"), os.path.join(work, "result.json")
@@ -165,6 +167,10 @@ def route_board(board, py, keep_tracks=False, suggest=True, tries=12, poll=lambd
                "--parent-pid", str(os.getpid())]           # this is KiCad's process: stop when it's gone
         if not suggest:
             cmd.append("--no-suggest")
+        if plane_cost is not None:
+            cmd += ["--plane-cost", str(plane_cost)]
+        if plane_layers is not None:
+            cmd += ["--plane-layers", plane_layers]
         ch = Child(cmd)
         rc = ch.wait(poll)
         if rc != 0 or not os.path.exists(rj):
@@ -228,15 +234,16 @@ class TroutingPlugin(pcbnew.ActionPlugin):
         if not deps_ok(py) and not self.install(parent, py):
             return
 
-        opts = OptionsDialog(parent)
+        opts = OptionsDialog(parent, trouting_kicad.layer_names(board, trouting_kicad.copper_layers(board)))
         if opts.ShowModal() != wx.ID_OK:
             opts.Destroy()
             return
         keep, sugg, tries = opts.keep.GetValue(), opts.suggest.GetValue(), opts.tries.GetValue()
+        planes = opts.planes
         opts.Destroy()
 
         while True:
-            res, new = self.run_router(parent, board, py, keep, sugg, tries)
+            res, new = self.run_router(parent, board, py, keep, sugg, tries, planes)
             if res is None:
                 return
             pcbnew.Refresh()
@@ -255,7 +262,7 @@ class TroutingPlugin(pcbnew.ActionPlugin):
             move_part(board, pick)
             pcbnew.Refresh()
 
-    def run_router(self, parent, board, py, keep, sugg, tries):
+    def run_router(self, parent, board, py, keep, sugg, tries, planes=(None, None)):
         import wx
         prog = wx.ProgressDialog("Trouting", "Reading the board...", maximum=100, parent=parent,
                                  style=wx.PD_APP_MODAL | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME)
@@ -268,7 +275,8 @@ class TroutingPlugin(pcbnew.ActionPlugin):
             go, _ = prog.Pulse(last[0])
             return go
         try:
-            res, new = route_board(board, py, keep_tracks=keep, suggest=sugg, tries=tries, poll=poll)
+            res, new = route_board(board, py, keep_tracks=keep, suggest=sugg, tries=tries, poll=poll,
+                                   plane_cost=planes[0], plane_layers=planes[1])
         finally:
             prog.Destroy()
         if res is None:
@@ -314,8 +322,10 @@ def _dialogs():
     import wx
 
     class OptionsDialog(wx.Dialog):
-        def __init__(self, parent):
+        def __init__(self, parent, board_layers):
             super().__init__(parent, title="Trouting")
+            self.board_layers = board_layers
+            self.planes = (None, None)
             s = wx.BoxSizer(wx.VERTICAL)
             s.Add(wx.StaticText(self, label="Routes every net of the board. Unlocked tracks and vias are replaced;\n"
                                             "locked ones stay. Ctrl+Z undoes it all."), 0, wx.ALL, 12)
@@ -330,9 +340,31 @@ def _dialogs():
             self.tries = wx.SpinCtrl(self, min=1, max=12, initial=12)
             row.Add(self.tries)
             s.Add(row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+            grid = wx.FlexGridSizer(2, 2, 6, 8)
+            grid.Add(wx.StaticText(self, label="Plane layer cost (1000 keeps tracks off the planes):"),
+                     0, wx.ALIGN_CENTER_VERTICAL)
+            self.plane_cost = wx.TextCtrl(self, size=(140, -1))
+            grid.Add(self.plane_cost)
+            grid.Add(wx.StaticText(self, label="Plane layers (such as In1.Cu,In2.Cu):"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self.plane_layers = wx.TextCtrl(self, size=(140, -1))
+            grid.Add(self.plane_layers)
+            s.Add(grid, 0, wx.LEFT | wx.RIGHT, 12)
+            s.Add(wx.StaticText(self, label="Empty: each setup's own cost, and the plane layers found from the pours."),
+                  0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
             s.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, 12)
             self.FindWindowById(wx.ID_OK).SetLabel("Route")
+            self.Bind(wx.EVT_BUTTON, self.on_ok, id=wx.ID_OK)
             self.SetSizerAndFit(s)
+
+        def on_ok(self, event):
+            from trouting.cli import plane_options
+            try:
+                self.planes = plane_options(self.plane_cost.GetValue(), self.plane_layers.GetValue(),
+                                            self.board_layers)
+            except ValueError as e:
+                wx.MessageBox(str(e), "Trouting", wx.OK | wx.ICON_ERROR, self)
+                return
+            event.Skip()                    # on to the dialog's own OK: it closes
 
     class ResultDialog(wx.Dialog):
         MOVE_AND_ROUTE = wx.ID_HIGHEST + 17         # a plain int: ShowModal returns ints

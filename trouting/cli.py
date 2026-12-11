@@ -276,6 +276,44 @@ def fit_jobs(jobs, n_items, log):
     return n
 
 
+def set_plane_layers(board_json, text, log):
+    """Name the plane layers in a dumped board ("In1.Cu,In2.Cu"; empty: none), in place
+    of the ones found from the pours. ValueError if one isn't a copper layer there."""
+    with open(board_json, encoding="utf-8") as fh:
+        d = json.load(fh)
+    names = [n.strip() for n in text.split(",") if n.strip()]
+    bad = [n for n in names if n not in d["layers"]]
+    if bad:
+        raise ValueError("no copper layer %s on this board (it has %s)"
+                         % (", ".join(bad), ", ".join(d["layers"])))
+    d["plane_layers"] = names
+    with open(board_json, "w", encoding="utf-8") as fh:
+        json.dump(d, fh)
+    log("  plane layers: %s" % (", ".join(names) or "none"))
+
+
+def plane_options(cost, layers, board_layers):
+    """The plugins' two plane fields, as typed: (plane cost, plane layers) for trouting.job,
+    None for a field left empty (the setups' own costs, the layers found from the pours).
+    ValueError says what is wrong."""
+    c = None
+    if cost.strip():
+        try:
+            c = float(cost)
+        except ValueError:
+            raise ValueError("Plane layer cost: %r is not a number" % cost.strip()) from None
+        if not c >= 1:
+            raise ValueError("Plane layer cost: at least 1, what a track on a signal layer costs")
+    n = [x.strip() for x in layers.split(",") if x.strip()] or None
+    if n:
+        bad = [x for x in n if x not in board_layers]
+        if bad:
+            raise ValueError("Plane layers: no copper layer %s on this board (it has %s)"
+                             % (", ".join(bad), ", ".join(board_layers)))
+        n = ",".join(n)
+    return c, n
+
+
 def portfolio(tries, plane_cost=None):
     """The first tries setups. plane_cost: one plane layer cost for all of them
     instead of each setup's own, which leaves the different via costs."""
@@ -405,17 +443,10 @@ def main(argv=None):
         for l in run_kicad(py, ["dump", w_src, j] + rip, cli=cli):
             log("  " + l)
         if a.plane_layers is not None:
-            with open(j, encoding="utf-8") as fh:
-                d = json.load(fh)
-            names = [n.strip() for n in a.plane_layers.split(",") if n.strip()]
-            bad = [n for n in names if n not in d["layers"]]
-            if bad:
-                sys.exit("trouting: --plane-layers: no copper layer %s on this board (it has %s)"
-                         % (", ".join(bad), ", ".join(d["layers"])))
-            d["plane_layers"] = names
-            with open(j, "w", encoding="utf-8") as fh:
-                json.dump(d, fh)
-            log("  plane layers: %s" % (", ".join(names) or "none"))
+            try:
+                set_plane_layers(j, a.plane_layers, log)
+            except ValueError as e:
+                sys.exit("trouting: --plane-layers: %s" % e)
         before, before_unc = drc(cli, w_src, work, "before")
 
         best = route_portfolio(j, a.tries, a.jobs, log, work if a.png else None,

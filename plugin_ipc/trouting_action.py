@@ -77,12 +77,16 @@ class Child:
             pass
 
 
-def start_router(board_json, result_json, tries, suggest):
+def start_router(board_json, result_json, tries, suggest, plane_cost=None, plane_layers=None):
     cmd = [sys.executable, "-u", "-m", "trouting.job", board_json, result_json, "--tries", str(tries),
            "--jobs", os.environ.get("TROUTING_JOBS") or str(os.cpu_count() or 4),
            "--parent-pid", str(os.getpid())]
     if not suggest:
         cmd.append("--no-suggest")
+    if plane_cost is not None:
+        cmd += ["--plane-cost", str(plane_cost)]
+    if plane_layers is not None:
+        cmd += ["--plane-layers", plane_layers]
     return Child(cmd)
 
 
@@ -111,6 +115,11 @@ def move_part(board, s):
             board.update_items([fp])
             return True
     return False
+
+
+def copper_layer_names(board):
+    """The board's copper layers by name, as the dump names them."""
+    return [board.get_layer_name(l) for l in board.get_enabled_layers() if tk_ipc.is_copper_layer(l)]
 
 
 # ---- the windows ----
@@ -149,7 +158,7 @@ class UI:
         self._result = result
         w.destroy()
 
-    def options(self):
+    def options(self, board_layers):
         tk, ttk = self.tk, self.ttk
         w, f = self._window()
         ttk.Label(f, text="Routes every net of the board. Unlocked tracks and vias are replaced;\n"
@@ -164,6 +173,15 @@ class UI:
         ttk.Label(row, text="Router setups to try (more: better result, longer):").pack(side="left")
         tries = tk.IntVar(value=12)
         ttk.Spinbox(row, from_=1, to=12, width=4, textvariable=tries).pack(side="left", padx=8)
+        grid = ttk.Frame(f)
+        grid.pack(anchor="w", pady=(8, 0))
+        cost, layers = tk.StringVar(), tk.StringVar()
+        ttk.Label(grid, text="Plane layer cost (1000 keeps tracks off the planes):").grid(row=0, column=0, sticky="w")
+        ttk.Entry(grid, width=18, textvariable=cost).grid(row=0, column=1, padx=8, pady=2)
+        ttk.Label(grid, text="Plane layers (such as In1.Cu,In2.Cu):").grid(row=1, column=0, sticky="w")
+        ttk.Entry(grid, width=18, textvariable=layers).grid(row=1, column=1, padx=8, pady=2)
+        ttk.Label(f, text="Empty: each setup's own cost, and the plane layers found from the pours.").pack(
+            anchor="w", pady=(4, 0))
         btns = ttk.Frame(f)
         btns.pack(anchor="e", pady=(14, 0))
 
@@ -172,7 +190,15 @@ class UI:
                 n = max(1, min(12, int(tries.get())))
             except Exception:
                 n = 12
-            self._close(w, {"keep": keep.get(), "suggest": sugg.get(), "tries": n})
+            from trouting.cli import plane_options
+            try:
+                pc, pl = plane_options(cost.get(), layers.get(), board_layers)
+            except ValueError as e:
+                from tkinter import messagebox
+                messagebox.showerror(TITLE, str(e), parent=w)
+                return
+            self._close(w, {"keep": keep.get(), "suggest": sugg.get(), "tries": n,
+                            "plane_cost": pc, "plane_layers": pl})
         ttk.Button(btns, text="Cancel", command=lambda: self._close(w, None)).pack(side="right")
         ttk.Button(btns, text="Route", command=ok, default="active").pack(side="right", padx=8)
         w.bind("<Return>", lambda e: ok())
@@ -270,7 +296,7 @@ def route_once(k, board, ui, opts):
     try:
         bj, rj = os.path.join(work, "board.json"), os.path.join(work, "result.json")
         tk_ipc.dump_board(k, board, bj, rip_up=not opts["keep"])
-        ch = start_router(bj, rj, opts["tries"], opts["suggest"])
+        ch = start_router(bj, rj, opts["tries"], opts["suggest"], opts.get("plane_cost"), opts.get("plane_layers"))
         if ui:
             if not ui.progress(ch):
                 return None, None                  # cancelled
@@ -299,7 +325,7 @@ def main():
     board = k.get_board()
     ui = make_ui()
     try:
-        opts = ui.options() if ui else {"keep": False, "suggest": False, "tries": 12}
+        opts = ui.options(copper_layer_names(board)) if ui else {"keep": False, "suggest": False, "tries": 12}
         if not opts:
             return
         while True:

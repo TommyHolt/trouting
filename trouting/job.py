@@ -2,6 +2,7 @@
 JSON: what the KiCad plugin runs, in a process of its own.
 
     python3 -m trouting.job board.json result.json [--tries N] [--jobs N] [--no-suggest]
+                                                   [--plane-cost C] [--plane-layers L1,L2]
 
 Progress goes to stdout, a line at a time. result.json holds the routes
 ({"tracks", "vias", "unrouted"}) and, when not everything routed, the checked
@@ -10,6 +11,7 @@ placement suggestions.
 import argparse
 import json
 import os
+import sys
 import time
 
 from . import cli
@@ -48,15 +50,24 @@ def main(argv=None):
     ap.add_argument("--tries", type=int, default=len(cli.SETUPS))
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--no-suggest", action="store_true")
+    ap.add_argument("--plane-cost", type=float, metavar="C", help="as trouting's --plane-cost")
+    ap.add_argument("--plane-layers", metavar="L1,L2", help="as trouting's --plane-layers")
     ap.add_argument("--parent-pid", type=int, metavar="PID",
                     help="stop when this process (KiCad) is gone")
     a = ap.parse_args(argv)
+    if a.plane_cost is not None and a.plane_cost < 1:
+        ap.error("--plane-cost is at least 1, what a track on a signal layer costs")
     if a.parent_pid:
         watch_parent(a.parent_pid)
     log = lambda m: print(m, flush=True)
 
     t0 = time.time()
-    best = cli.route_portfolio(a.board_json, a.tries, a.jobs, log)
+    if a.plane_layers is not None:
+        try:
+            cli.set_plane_layers(a.board_json, a.plane_layers, log)
+        except ValueError as e:
+            sys.exit("Plane layers: %s" % e)
+    best = cli.route_portfolio(a.board_json, a.tries, a.jobs, log, plane_cost=a.plane_cost)
     b = cli._BOARD
     res = {"out": best["out"], "setup": best["setup"], "hot": best["hot"], "suggestions": []}
     log("best: %d unrouted, %d vias (%.0fs)" % (best["unrouted"], best["vias"], time.time() - t0))
