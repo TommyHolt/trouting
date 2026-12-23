@@ -49,7 +49,10 @@ META = {
     "license": "MIT",
     "resources": {"homepage": "https://github.com/TommyHolt/trouting"},
     "tags": ["routing", "autorouter", "pcb"],
-    "versions": [{"version": __version__, "status": "testing", "kicad_version": "9.0", "platforms": []}],
+    # The SWIG plugin ends with KiCad 10: KiCad fills a missing patch number with 999, so "10.0" keeps
+    # every 10.0.x and leaves out the 10.99 nightlies and KiCad 11, which have no SWIG
+    "versions": [{"version": __version__, "status": "testing", "kicad_version": "9.0",
+                  "kicad_version_max": "10.0", "platforms": []}],
 }
 FULL_IPC = (
     "Trouting (short for Tommy's routing) routes the open board from the PCB editor. It routes every "
@@ -155,6 +158,7 @@ def main():
     meta = json.loads(json.dumps(META))
     meta["description_full"] = FULL_IPC % names
     meta["versions"][0].update(version=a.ipc_version, kicad_version="10.99", runtime="ipc", platforms=platforms)
+    del meta["versions"][0]["kicad_version_max"]
     out = os.path.join(ROOT, "dist", "trouting-%s-kicad11-pcm.zip" % a.ipc_version)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("metadata.json", json.dumps(meta, indent=2))
