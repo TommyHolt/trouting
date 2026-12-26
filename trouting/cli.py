@@ -456,6 +456,11 @@ def main(argv=None):
             json.dump(best["out"], fh)
         w_out = os.path.join(work, "out.kicad_pcb")
         log("best: via cost %.1f, plane cost %.1f" % best["setup"])
+        tp = best["out"].get("tight_pins")
+        if tp:
+            log("  pads no track can leave with the usual margin: exact distances at %s%s%s" % (
+                ", ".join(tp["exact"]) or "-", "; off the grid: " + ", ".join(tp["off_grid"]) if tp["off_grid"] else "",
+                "; no way out even so: " + ", ".join(tp["stuck"]) if tp["stuck"] else ""))
         for l in run_kicad(py, ["apply", w_src, routes, w_out] + rip, cli=cli):
             log("  " + l)
         for ext in (".kicad_pro", ".kicad_dru"):        # the DRC after: by the board's own rules too

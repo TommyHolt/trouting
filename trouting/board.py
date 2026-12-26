@@ -19,6 +19,7 @@ from shapely.ops import unary_union
 BIG = 1e6
 NO_NET = -1        # copper of no net, board edge, keepouts, holes: in everyone's way
 MARGIN = 0.01      # mm on every clearance, for the grid's straight lines between cell centres
+EPS = 1e-6         # mm (a nanometre): what an exact distance check rounds by
 
 
 def poly_of(rings, holes=None):
@@ -385,9 +386,8 @@ class Board:
                 continue
             idx, X, Y = self.patch(g, self.rmax)
             dist = shapely.distance(g, shapely.points(X, Y))
-            for ci, cn in enumerate(self.clrs):
-                thr = c[ci] if isinstance(c, list) else c if fixed else max(c, cn)
-                self.merge(ci, l * WH + idx, (dist - thr).astype(np.float32), n)
+            for ci in range(C):
+                self.merge(ci, l * WH + idx, (dist - self.item_clr_in(c, fixed, ci)).astype(np.float32), n)
         # per class, the least clearance taken off the arrays near copper (a via's hole
         # check adds the hole clearance on top of it)
         self.cbase = [min([cn] + [it[3][ci] for it in self.items if isinstance(it[3], list) and not it[4]])
@@ -419,6 +419,31 @@ class Board:
                 for ln in k["layers"]:
                     if ln in self.li:
                         self.via_block[self.cells_in(g, self.li[ln])] = 1
+
+    def item_clr_in(self, c, fixed, ci):
+        """The clearance an item (clearance c, see collect_items) keeps from a net of class ci."""
+        return c[ci] if isinstance(c, list) else c if fixed else max(c, self.clrs[ci])
+
+    def step_room(self, n, l, a, b):
+        """Net n's room from fixed copper (mm beyond the clearance, as static_d) along the straight steps
+        from a[i] to b[i] (points in mm) on layer l: the least over each whole step, not just at its ends."""
+        ci = self.cc[n]
+        if not hasattr(self, "_trees"):
+            self._trees = {}
+        if (l, ci) not in self._trees:
+            its = [it for it in self.items if it[0] == l and not it[1].is_empty]
+            geoms = np.array([it[1] for it in its], object)
+            self._trees[l, ci] = (shapely.STRtree(geoms), geoms, np.array([it[2] for it in its], int),
+                                  np.array([self.item_clr_in(it[3], it[4], ci) for it in its]))
+        tree, geoms, nets, clr = self._trees[l, ci]
+        steps = shapely.linestrings(np.stack([a, b], 1))
+        room = np.full(len(steps), BIG)
+        si, ii = tree.query(steps, predicate="dwithin", distance=self.rmax)
+        keep = nets[ii] != n
+        si, ii = si[keep], ii[keep]
+        np.minimum.at(room, si, shapely.distance(steps[si], geoms[ii]) - clr[ii])
+        edge = shapely.distance(steps, self.outline.boundary) - self.edge_clr
+        return np.where(shapely.contains(self.outline, steps), np.minimum(room, edge), -BIG)
 
     def static_d(self, n, sl=slice(None)):
         """Net n's room from fixed copper (mm beyond the clearance) at nodes sl."""

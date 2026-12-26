@@ -238,6 +238,11 @@ What it doesn't do yet:
   from under one chip, it can leave a few of them unrouted.
 - **Big, dense boards can take hours.** A 4-layer board with 1151 pads and two fine-pitch chips
   still had 11 connections unrouted after 3 hours.
+- **Pins with nothing to spare** (0.4 mm pitch, 0.2 mm pads, tracks and clearance) leave a track
+  exactly the clearance, with no room for the 0.01 mm margin the grid's steps are kept away from
+  copper by. Nets with such a pad are measured exactly around it instead (`find_tight`, listed in
+  the log). The pad's centre line must then lie on the 0.05 mm grid, off it by no more than the
+  room there is: a track at the cell centre line has to keep the clearance on both sides.
 - **Pours on nets other than the plane net** (a +3V3 pour, say) aren't
   modelled, so they can be left with isolated copper. So can a strip of the
   plane net's own pour too narrow for a via: KiCad warns of it if the zone
@@ -282,6 +287,7 @@ python3 test/t_suggest.py mine scan          # turn each part, list the turns th
 python3 test/t_suggest.py mine fix U2:270    # break it so, then see what the suggestions find
 python3 test/t_rules.py           # the custom-rules engine against KiCad's semantics
 python3 test/t_rules.py --route   # also route the demo under test/rules/demo.kicad_dru, DRC after
+python3 test/t_tight_pins.py      # fine-pitch chips with no room to spare (no KiCad needed)
 ```
 
 ## License

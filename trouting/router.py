@@ -11,6 +11,7 @@ placement suggestions work from).
 Plane nets (a pour over >= 25 % of a layer) aren't routed pad to pad: each
 pad not already in the pour gets a short track and a via into it.
 """
+import functools
 import math
 import time
 
@@ -18,7 +19,7 @@ import numpy as np
 import shapely
 from scipy import ndimage
 
-from .board import MARGIN, shape_of
+from .board import EPS, MARGIN, shape_of
 from .core import Grid, Path, thin_of
 
 
@@ -36,6 +37,43 @@ def shrink(mask, r):
         return mask.copy()
     m = np.pad(mask, 1)                   # outside the array counts as outside
     return (ndimage.distance_transform_edt(m) > r)[1:-1, 1:-1]
+
+
+STEPS = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+
+
+@functools.lru_cache(maxsize=None)
+def step_reach(d, via_a, via_b, res):
+    """How far apart (in cells) two shapes' centres on the grid must be to keep d (cells) from each other,
+    when the nodes of their paths are what is compared and the steps between nodes (8 ways) can come
+    closer: r such that nodes at least r apart (dx^2 + dy^2 >= r^2) never have steps nearer than d
+    (less 1 nm). A via is a point. Found by trying every pair of steps; r^2 is half a cell^2 under an
+    integer, so a node exactly r away stays free whatever the float rounding."""
+    R = int(math.ceil(d)) + 3
+    ox, oy = np.meshgrid(np.arange(-R, R + 1), np.arange(-R, R + 1))
+    worst = 0
+    for ax, ay in ([(0, 0)] if via_a else STEPS):
+        for bx, by in ([(0, 0)] if via_b else STEPS):
+            # step a: (0, 0) to (ax, ay); step b: (ox, oy) to (ox + bx, oy + by)
+            ends = [(ox, oy), (ox + bx, oy + by)]
+            near = np.min([(x - p) ** 2 + (y - q) ** 2 for x, y in ends for p, q in ((0, 0), (ax, ay))], axis=0)
+            dist = np.min([point_to_step(x, y, 0, 0, ax, ay) for x, y in ends] +
+                          [point_to_step(p, q, ox, oy, ox + bx, oy + by) for p, q in ((0, 0), (ax, ay))], axis=0)
+            if (ax or ay) and (bx or by):                    # steps that cross are no distance apart
+                side = lambda x0, y0, x1, y1, x, y: (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)
+                dist = np.where((side(0, 0, ax, ay, ox, oy) * side(0, 0, ax, ay, ox + bx, oy + by) < 0) &
+                                (side(ox, oy, ox + bx, oy + by, 0, 0) * side(ox, oy, ox + bx, oy + by, ax, ay) < 0), 0.0, dist)
+            short = dist < d - EPS / res
+            if short.any():
+                worst = max(worst, int(near[short].max()) + 1)
+    return math.sqrt(max(worst, 1) - 0.5)
+
+
+def point_to_step(x, y, x0, y0, x1, y1):
+    """Distance from the points (x, y) to the step (x0, y0) - (x1, y1); a step may be a point."""
+    dx, dy = x1 - x0, y1 - y0
+    t = np.clip(((x - x0) * dx + (y - y0) * dy) / np.maximum(dx * dx + dy * dy, 1e-12), 0, 1)
+    return np.hypot(x - (x0 + t * dx), y - (y0 + t * dy))
 
 
 class Options:
@@ -62,6 +100,7 @@ class Options:
     spoke_cost = 0.0         # extra cost per step across a thermal pad's spoke and where it lands
                              # (up front, for every pad; 0: off, starved pads are fed after routing)
     min_spokes = 2           # KiCad's zone minimum spoke count
+    tight_pins = True        # a pad no track can leave with MARGIN gets exact distances (see find_tight)
     log = print
 
 
@@ -110,22 +149,24 @@ class Router:
         # between two depends on both classes and on track or via)
         hole_clr = b.hole_clr
         h2h = b.h2h
+        # (tight: see find_tight; the shapes of tight nets are classes of their own, whose distances are exact)
+        self.tight = self.find_tight()
         tcls = set()
         for n, r in enumerate(rules):
-            tcls.add((r["width"], b.cc[n]))
+            tcls.add((r["width"], b.cc[n], n in self.tight))
             if self.neck_w[n]:
-                tcls.add((self.neck_w[n], b.cc[n]))
-        self.tcls = sorted(tcls) or [(0.25, 0)]
-        self.vcls = sorted({(r["via_d"], r["via_drill"], b.cc[n]) for n, r in enumerate(rules)}) or [(0.6, 0.3, 0)]
+                tcls.add((self.neck_w[n], b.cc[n], n in self.tight))
+        self.tcls = sorted(tcls) or [(0.25, 0, False)]
+        self.vcls = sorted({(r["via_d"], r["via_drill"], b.cc[n], n in self.tight) for n, r in enumerate(rules)}) or [(0.6, 0.3, 0, False)]
         T = len(self.tcls)
         self.K = T + len(self.vcls)
-        # (kind, half size, drill radius, clearance class) of each class
-        shapes = [("t", w / 2, 0.0, c) for w, c in self.tcls] + [("v", d / 2, dr / 2, c) for d, dr, c in self.vcls]
+        # (kind, half size, drill radius, clearance class, tight) of each class
+        shapes = [("t", w / 2, 0.0, c, x) for w, c, x in self.tcls] + [("v", d / 2, dr / 2, c, x) for d, dr, c, x in self.vcls]
 
         def reach(a, k):
             """Closest two shapes' centres may be: a (one of the net's) and class k."""
-            ka, ha, ra, ca = a
-            kb, hb, rb, cb = shapes[k]
+            ka, ha, ra, ca, xa = a
+            kb, hb, rb, cb, xb = shapes[k]
             d = ha + hb + b.pair_clr(ca, ka, cb, kb)        # copper to copper
             if ka == "v":
                 d = max(d, ra + hole_clr + hb)              # its hole to the other's copper
@@ -133,16 +174,19 @@ class Router:
                 d = max(d, rb + hole_clr + ha)
             if ka == "v" and kb == "v":
                 d = max(d, ra + rb + h2h)
+            if xa or xb:              # a tight net: no margin, the steps between nodes are checked instead
+                return step_reach(d / res, ka == "v", kb == "v", res)
             return (d + MARGIN) / res
         self.per = []
         for n, r in enumerate(rules):
             c = b.cc[n]
             w2 = self.neck_w[n] or r["width"]
-            tw, tn = ("t", r["width"] / 2, 0.0, c), ("t", w2 / 2, 0.0, c)
-            vs = ("v", r["via_d"] / 2, r["via_drill"] / 2, c)
+            x = n in self.tight
+            tw, tn = ("t", r["width"] / 2, 0.0, c, x), ("t", w2 / 2, 0.0, c, x)
+            vs = ("v", r["via_d"] / 2, r["via_drill"] / 2, c, x)
             self.per.append({
-                "kt": self.tcls.index((r["width"], c)), "kt2": self.tcls.index((w2, c)),
-                "kv": T + self.vcls.index((r["via_d"], r["via_drill"], c)),
+                "kt": self.tcls.index((r["width"], c, x)), "kt2": self.tcls.index((w2, c, x)),
+                "kv": T + self.vcls.index((r["via_d"], r["via_drill"], c, x)),
                 # (the static arrays have the clearance taken off already; a drill
                 # keeps the hole clearance, of which the copper clearance is taken off)
                 "thr": r["width"] / 2 + MARGIN, "thr2": w2 / 2 + MARGIN,
@@ -164,6 +208,8 @@ class Router:
                 continue
             self.nets.append(n)
         self.own = {n: np.unique(np.concatenate([t["own"] for t in b.terminals[n]])) for n in self.nets}
+        for n, (cells, _) in self.tight.items():
+            self.own[n] = np.union1d(self.own[n], cells[0])
         self.novia = {n: np.unique(np.concatenate([t["novia"] for t in b.terminals[n]])) for n in self.nets}
         self.via_pads = self.exposed_pads()
         # where a narrowed track lies inside its own copper
@@ -173,6 +219,9 @@ class Router:
                 cs = [b.cells_in(g, l, shrink=self.neck_w[n] / 2)
                       for t in b.terminals[n] for it in t["items"] for l, g in it["geoms"].items()]
                 self.own2[n] = np.unique(np.concatenate(cs)).astype(np.int32) if cs else None
+        for n, (cells, _) in self.tight.items():
+            if self.neck_w[n]:
+                self.own2[n] = np.union1d(self.own2[n], cells[-1]) if self.own2.get(n) is not None else cells[-1]
         # hole to hole: a net's vias keep away from its own holes (other nets' are kept
         # further away by the copper clearance already)
         self.own_holes = {}
@@ -270,9 +319,83 @@ class Router:
                     out += [b.cells_in(g.buffer(R), l) for l, g in it["geoms"].items()]
         return np.unique(np.concatenate(out)).astype(np.int32) if out else None
 
-    def pad_escapes(self, n, it, w):
+    def find_tight(self):
+        """The nets with a pad that no track can leave with MARGIN on every clearance, but can with
+        none: with fine pitch, pads and tracks that leave nothing to spare (0.4 mm pitch, 0.2 mm
+        pads, track and clearance). MARGIN covers the dip of a step between two nodes below the
+        distance at both ends; where it's in the way, the step itself is measured, in a net's
+        fanout_mm around such a pad: a node closer than MARGIN to the copper is used when the steps
+        to the nodes beside it keep the clearance exactly (safe_cells), and the net's tracks keep
+        the distance to others' tracks that grid steps need (step_reach). {net: ([safe cells for
+        each of its track widths], [pad names])}; pads not even that helps are in self.tight_stuck.
+        Everything else is as without. A pad's centre line must lie on the grid for a track with
+        nothing to spare: pads off it by more than a nanometre across them are listed in self.tight_off, with the offset (mm)."""
+        b, R = self.b, self.o.fanout_mm
+        out = {}
+        self.tight_stuck, self.tight_off = [], []
+        if not self.o.tight_pins:
+            return out
+        for n, terms in b.terminals.items():
+            if n not in b.planes and len(terms) < 2:
+                continue
+            ws = sorted({b.net_rule[n]["width"], self.neck_w[n] or b.net_rule[n]["width"]}, reverse=True)
+            own = np.unique(np.concatenate([t["own"] for t in terms]))
+            pads, near = [], []
+            for t in terms:
+                for it in t["items"]:
+                    if it["kind"] != "pad" or self.pad_escapes(n, it, ws[-1]):
+                        continue
+                    cells = np.unique(np.concatenate([b.cells_in(g.buffer(R), l) for l, g in it["geoms"].items()]))
+                    if self.pad_escapes(n, it, ws[-1], self.safe_cells(n, ws, len(ws) - 1, cells, own)):
+                        pads.append(it["name"])
+                        near.append(cells)
+                    else:
+                        self.tight_stuck.append("%s:%s" % (b.net_names[n], it["name"]))
+                    x0, y0, x1, y1 = it["geoms"][min(it["geoms"])].bounds
+                    off = (np.array([x0 + x1, y0 + y1]) / 2 / b.res + 0.5) % 1 * b.res - b.res / 2     # of its middle from the nearest cell centre
+                    if x1 - x0 > 1.5 * (y1 - y0):                  # a long pad: only across it counts
+                        off[0] = 0
+                    elif y1 - y0 > 1.5 * (x1 - x0):
+                        off[1] = 0
+                    if np.abs(off).max() > EPS:
+                        self.tight_off.append("%s:%s (%+.4f, %+.4f)" % (b.net_names[n], it["name"], *off))
+            if pads:
+                near = np.unique(np.concatenate(near))
+                out[n] = ([self.safe_cells(n, ws, i, near, own) for i in range(len(ws))], pads)
+        return out
+
+    def safe_cells(self, n, ws, i, cells, own):
+        """Of the cells (nodes) a track of net n of width ws[i] misses by less than MARGIN (it has
+        room for its half width and not for MARGIN more), those it may use all the same: from there
+        each step to a cell it may use (own copper counts) keeps the clearance along the whole
+        step, to the width that can take the step (ws, widest first, from i on)."""
+        b = self.b
+        cells = np.asarray(cells)
+        room = b.static_d(n, cells)
+        cells = cells[(room >= ws[i] / 2 - EPS) & (room < ws[i] / 2 + MARGIN)]
+        l, xy = cells // b.WH, cells % b.WH
+        x, y = xy % b.W, xy // b.W
+        bad = np.zeros(len(cells), bool)
+        for dx, dy in STEPS:
+            inside = (x + dx >= 0) & (x + dx < b.W) & (y + dy >= 0) & (y + dy < b.H)
+            nb = np.where(inside, cells + dy * b.W + dx, cells)
+            room = b.static_d(n, nb)
+            mine = np.isin(nb, own)
+            need = np.full(len(cells), np.nan)
+            for w in ws[i:]:
+                need = np.where(np.isnan(need) & (mine | (room >= w / 2 - EPS)), w / 2 - EPS, need)
+            go = inside & ~np.isnan(need)
+            for ll in np.unique(l[go]):
+                sel = go & (l == ll)
+                a = np.stack([b.cx(x[sel]), b.cy(y[sel])], 1)
+                c = np.stack([b.cx(x[sel] + dx), b.cy(y[sel] + dy)], 1)
+                bad[sel] |= b.step_room(n, int(ll), a, c) < need[sel]
+        return cells[~bad].astype(np.int32)
+
+    def pad_escapes(self, n, it, w, safe=None):
         """Can a track of width w get from pad item it (net n) to fanout_mm away from
-        it, past the fixed copper around it, on one of its layers?"""
+        it, past the fixed copper around it, on one of its layers? (safe: nodes it may
+        use all the same, see safe_cells)"""
         b = self.b
         thr, R = w / 2 + MARGIN, self.o.fanout_mm
         eight = np.ones((3, 3), bool)
@@ -293,6 +416,8 @@ class Router:
                 m[yy[sel], xx[sel]] = True
                 return m
             ok |= local(b.cells_in(g, l, shrink=w / 2))      # its own copper
+            if safe is not None:
+                ok |= local(safe)
             start = local(b.cells_in(g, l)) & ok
             if not start.any():
                 continue
@@ -1535,4 +1660,8 @@ class Router:
         for n in self.nets:
             for t in self.failed.get(n, []):
                 unrouted.append({"net": self.b.net_names[n], "pads": t["names"]})
-        return {"tracks": tracks, "vias": vias, "unrouted": unrouted}
+        out = {"tracks": tracks, "vias": vias, "unrouted": unrouted}
+        if self.tight or self.tight_stuck:
+            out["tight_pins"] = {"exact": sorted("%s:%s" % (self.b.net_names[n], p) for n, (_, ps) in self.tight.items() for p in ps),
+                                 "off_grid": sorted(self.tight_off), "stuck": sorted(self.tight_stuck)}
+        return out
