@@ -3,13 +3,13 @@
 (kicad-python), which replaced the pcbnew Python module. It writes and reads the
 same JSON as trouting_kicad.py, so the router is the same for both.
 
-    python3 trouting_kicad_ipc.py dump  board.kicad_pcb board.json [--rip-up] [--kicad-cli PATH]
-    python3 trouting_kicad_ipc.py apply board.kicad_pcb routes.json out.kicad_pcb [--rip-up] [--kicad-cli PATH]
+    python3 trouting_kicad_ipc.py dump  board.kicad_pcb board.json [--rip-up] [--nets=SPEC] [--kicad-cli PATH]
+    python3 trouting_kicad_ipc.py apply board.kicad_pcb routes.json out.kicad_pcb [--rip-up] [--nets=SPEC] [--kicad-cli PATH]
     python3 trouting_kicad_ipc.py fills board.kicad_pcb fills.json [--kicad-cli PATH]
 
 From the command line it starts KiCad's headless API server (kicad-cli api-server)
 on the board. The plugin calls dump_board() and apply_routes() on the board open
-in the PCB editor instead.
+in the PCB editor instead. --nets=SPEC: as in trouting_kicad.py.
 """
 import json
 import math
@@ -24,6 +24,7 @@ from kipy.board_types import ArcTrack, BoardArc, BoardBezier, BoardCircle, Board
     BoardSegment, BoardText, BoardTextBox, Track, Via, Zone
 from kipy.geometry import Vector2
 from kipy.proto.board import board_types_pb2 as bt
+from kipy.proto.common.types import base_types_pb2
 from kipy.util.board_layer import is_copper_layer
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.affinity import affine_transform
@@ -41,6 +42,8 @@ NPTH = bt.PadType.Value("PT_NPTH")
 ZCONN = {0: -1, 1: -1, 2: 0, 3: 1, 4: 2, 5: 3}
 TEARDROP = bt.ZoneType.Value("ZT_TEARDROP")
 RULE_AREA = bt.ZoneType.Value("ZT_RULE_AREA")
+POWER_PINS = {base_types_pb2.ElectricalPinType.Value("EPT_POWER_INPUT"),
+              base_types_pb2.ElectricalPinType.Value("EPT_POWER_OUTPUT")}
 
 
 def say(msg):
@@ -563,7 +566,54 @@ def net_rules(board, nets, rules):
 
 
 # ---- dump ----
-def dump_board(k, board, path, rip_up, pro_path=None):
+def ripped(item, rip_up, only):
+    """Does rip-up take this track, via or teardrop up? only: the nets being routed (None: all)."""
+    return rip_up and (only is None or (item.net.name if item.net else "") in only)
+
+
+def selected_nets(board):
+    """The nets of what is selected in the PCB editor, and the ones left out (see
+    trouting.nets.selection): selected tracks, vias, zones (not rule areas) and pads, and
+    the pads of selected footprints, without their supply and ground nets: those with a
+    power pin, a copper zone, or a power name or net class. KiCad's own nets on unused pins
+    (unconnected-...) have nothing to route and are left out. Returns (nets, left out)."""
+    from trouting.nets import is_power, selection
+    direct, of_parts, power = set(), set(), set()
+    try:
+        items = board.get_selection()
+    except Exception:
+        return set(), set()
+    for it in items:
+        pads = getattr(getattr(it, "definition", None), "pads", None)     # a footprint: its pads
+        for x in (pads if pads is not None else [it]):
+            if isinstance(x, Zone) and x.type == RULE_AREA:
+                continue
+            net = getattr(x, "net", None)
+            if net is None or not net.name:
+                continue
+            (of_parts if pads is not None else direct).add(net.name)
+            pin = getattr(getattr(x, "symbol_pin", None), "type", None)
+            if pin in POWER_PINS:
+                power.add(net.name)
+    if of_parts - direct - power:
+        try:
+            power |= {z.net.name for z in board.get_zones() if z.type != RULE_AREA and z.net and z.net.name}
+            classes = board_nets(board)
+        except Exception:
+            classes = {}
+        power |= {n for n in of_parts if is_power(n, classes.get(n))}
+    keep = lambda ns: {n for n in ns if not n.startswith("unconnected-(")}
+    return selection(keep(direct), keep(of_parts), power)
+
+
+def board_nets(board):
+    """{net name: net class name}, for picking nets by name or class."""
+    return {n: r["class"] for n, r in net_rules(board, board.get_nets(), design_rules(board)).items()}
+
+
+def dump_board(k, board, path, rip_up, pro_path=None, only=None, unmatched=()):
+    """Write what the router needs to path. only: route only these nets (names; None: all).
+    unmatched: the parts of --nets that named no net, passed on for the message."""
     layers = sorted(l for l in board.get_enabled_layers() if is_copper_layer(l))
     layers = [F_CU] + [l for l in layers if l not in (F_CU, B_CU)] + ([B_CU] if B_CU in layers else [])
     names = [board.get_layer_name(l) for l in layers]
@@ -787,7 +837,7 @@ def dump_board(k, board, path, rip_up, pro_path=None):
         place = [math.cos(a), math.sin(a), -math.sin(a), math.cos(a), f.position.x, f.position.y]
         zones += [(z, f.reference_field.text.value, place) for z in f.definition.items if isinstance(z, Zone)]
     for z, zref, place in zones:
-        if rip_up and z.type == TEARDROP:
+        if z.type == TEARDROP and ripped(z, rip_up, only):
             continue
         zl = [lname[l] for l in layers if l in set(z.layers)]
         g = pwh_shapely(z.outline)
@@ -809,7 +859,7 @@ def dump_board(k, board, path, rip_up, pro_path=None):
                                "polys": polys, "holes": holes})
 
     for t in board.get_tracks():
-        if rip_up and not t.locked:
+        if not t.locked and ripped(t, rip_up, only):
             continue
         e = {"net": t.net.name if t.net else "", "layer": lname.get(t.layer, str(t.layer)),
              "a": pt(t.start), "b": pt(t.end), "w": mm(t.width), "locked": t.locked}
@@ -817,7 +867,7 @@ def dump_board(k, board, path, rip_up, pro_path=None):
             e["mid"] = pt(t.mid)
         d["tracks"].append(e)
     for v in board.get_vias():
-        if rip_up and not v.locked:
+        if not v.locked and ripped(v, rip_up, only):
             continue
         dl = v.padstack.drill
         top, bot = dl.start_layer, dl.end_layer
@@ -841,6 +891,9 @@ def dump_board(k, board, path, rip_up, pro_path=None):
     d["pads"].sort(key=lambda e: (e["ref"], e["num"], e["at"]))
     d["footprints"].sort(key=lambda e: e["ref"])
     d["dru"], d["netclasses"] = project_rules(pro_path or _project_file(board))
+    if only is not None:
+        d["route_nets"] = sorted(only)
+        d["nets_unmatched"] = list(unmatched)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(d, fh)
     say("dumped %d copper layers, %d footprints, %d pads, %d nets, %d tracks, %d vias%s"
@@ -885,17 +938,19 @@ def own_override(p, f):
 
 
 # ---- apply ----
-def apply_routes(board, r, rip_up, message="Trouting"):
+def apply_routes(board, r, rip_up, message="Trouting", only=None):
     """Put routes {"tracks", "vias"} on the board in one undoable step (taking the
-    unlocked copper off first, with rip_up) and refill the zones."""
+    unlocked copper off first, with rip_up: only that of the nets in only, when given)
+    and refill the zones."""
     nets = {n.name: n for n in board.get_nets()}
     layers = [l for l in board.get_enabled_layers() if is_copper_layer(l)]
     lid = {board.get_layer_name(l): l for l in layers}
     commit = board.begin_commit()
     try:
         if rip_up:
-            gone = [t for t in board.get_tracks() if not t.locked] + [v for v in board.get_vias() if not v.locked] + \
-                   [z for z in board.get_zones() if z.type == TEARDROP]
+            gone = [t for t in board.get_tracks() if not t.locked and ripped(t, rip_up, only)] + \
+                   [v for v in board.get_vias() if not v.locked and ripped(v, rip_up, only)] + \
+                   [z for z in board.get_zones() if z.type == TEARDROP and ripped(z, rip_up, only)]
             if gone:
                 board.remove_items(gone)
         new = []
@@ -999,6 +1054,7 @@ if __name__ == "__main__":
         cli = argv[i + 1]
         del argv[i:i + 2]
     rip = "--rip-up" in argv
+    spec = next((a.split("=", 1)[1] for a in argv if a.startswith("--nets=")), None)
     args = [a for a in argv if not a.startswith("--")]
     if len(args) < 3:
         sys.exit(__doc__)
@@ -1008,14 +1064,18 @@ if __name__ == "__main__":
     pro = os.path.splitext(os.path.abspath(args[1]))[0] + ".kicad_pro"
     s = Server(cli, args[1])
     try:
+        only, unmatched = None, []
+        if spec is not None:
+            from trouting.nets import pick_nets          # beside this script
+            only, unmatched = pick_nets(spec, board_nets(s.board))
         if args[0] == "dump":
-            dump_board(s.kicad, s.board, args[2], rip, pro if os.path.exists(pro) else None)
+            dump_board(s.kicad, s.board, args[2], rip, pro if os.path.exists(pro) else None, only, unmatched)
         elif args[0] == "fills":
             fills(s.board, args[2])
         elif args[0] == "apply":
             with open(args[2], encoding="utf-8") as fh:
                 r = json.load(fh)
-            apply_routes(s.board, r, rip)
+            apply_routes(s.board, r, rip, only=only)
             for ext in (".kicad_pcb", ".kicad_pro", ".kicad_prl"):   # KiCad won't save over an old project
                 f = os.path.splitext(os.path.abspath(args[3]))[0] + ext
                 if os.path.exists(f):

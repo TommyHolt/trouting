@@ -4,6 +4,7 @@ examples:
   trouting board.kicad_pcb                      route in place (keeps board.kicad_pcb.trouting-bak)
   trouting board.kicad_pcb -o routed.kicad_pcb  write the result somewhere else
   trouting board.kicad_pcb --keep-tracks        keep the existing tracks, route the rest
+  trouting board.kicad_pcb --nets "USB_D*,/CLK" route only these nets, leave the rest as it is
   trouting board.kicad_pcb --png routed.png     also draw the result
   trouting board.kicad_pcb --plane-cost 1000    keep signal tracks off the plane layers where it can
   trouting board.kicad_pcb --plane-cost 1000 --plane-layers In1.Cu,In2.Cu
@@ -348,6 +349,11 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
         log("  custom rules: %d read from the .kicad_dru" % len(R.rules))
     for note in _BOARD.rule_notes:
         log("  " + note)
+    if _BOARD.only is not None:
+        names = sorted(_BOARD.net_names[n] for n in _BOARD.only)
+        log("  routing only %d net%s: %s; the other nets stay as they are"
+            % (len(names), "" if len(names) == 1 else "s",
+               ", ".join(names[:12]) + (", ..." if len(names) > 12 else "")))
     if R and R.unknown_rules:
         log("  rules whose condition Trouting can't evaluate, taken as applying where that is stricter: "
             + ", ".join(sorted(R.unknown_rules)))
@@ -400,6 +406,10 @@ def main(argv=None):
     ap.add_argument("--keep-tracks", action="store_true",
                     help="keep the tracks and vias already on the board and route only what is missing "
                          "(by default only locked tracks are kept)")
+    ap.add_argument("--nets", metavar="NETS",
+                    help="route only these nets, comma-separated, with * and ? as wildcards; a name "
+                         "matches with or without its sheet path, class:NAME takes a net class "
+                         "(\"USB_D*,/CLK,class:Power\"). The other nets' tracks stay as they are")
     ap.add_argument("--tries", type=int, default=len(SETUPS), metavar="N",
                     help="router setups to try, best result kept (1-%d, default %%(default)s)" % len(SETUPS))
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, metavar="N",
@@ -438,10 +448,18 @@ def main(argv=None):
             if os.path.exists(side):
                 shutil.copy(side, os.path.join(work, "in" + ext))
         rip = [] if a.keep_tracks else ["--rip-up"]
+        if a.nets is not None:
+            rip.append("--nets=" + a.nets)          # the KiCad side picks them, for dump and apply alike
         j = os.path.join(work, "board.json")
         log("reading %s" % os.path.basename(src))
         for l in run_kicad(py, ["dump", w_src, j] + rip, cli=cli):
             log("  " + l)
+        if a.nets is not None:
+            with open(j, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if d.get("nets_unmatched") or not d.get("route_nets"):
+                sys.exit("trouting: --nets: no net on this board matches %s"
+                         % ", ".join(d.get("nets_unmatched") or [a.nets]))
         if a.plane_layers is not None:
             try:
                 set_plane_layers(j, a.plane_layers, log)

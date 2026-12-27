@@ -110,6 +110,15 @@ class Board:
         self.build_static()
         self.find_planes()
         self.build_terminals()
+        # --nets / the plugin's selection: only these nets are routed. The others' copper
+        # (pads, tracks, vias) stays where it is, as fixed copper; a plane net among them
+        # isn't stitched. The plane layers keep their cost all the same.
+        self.only = None
+        if d.get("route_nets") is not None:
+            self.only = {self.ni[n] for n in d["route_nets"] if n in self.ni}
+            self.terminals = {n: t for n, t in self.terminals.items() if n in self.only}
+            self.planes = {n: p for n, p in self.planes.items() if n in self.only}
+            self.side_pours = {k: r for k, r in self.side_pours.items() if k[0] in self.only}
 
     def small_vias(self, rules):
         """Nets with a pin on a fine-pitch part (pins closer than the net's via and its

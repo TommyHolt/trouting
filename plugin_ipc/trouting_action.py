@@ -158,11 +158,16 @@ class UI:
         self._result = result
         w.destroy()
 
-    def options(self, board_layers):
+    def options(self, board_layers, selection=(), left=()):
         tk, ttk = self.tk, self.ttk
         w, f = self._window()
         ttk.Label(f, text="Routes every net of the board. Unlocked tracks and vias are replaced;\n"
                           "locked ones stay. Ctrl+Z undoes it all.").pack(anchor="w", pady=(0, 10))
+        # something selected in the editor: route only its nets, the rest stays as it is
+        only = tk.BooleanVar(value=bool(selection))
+        if selection:
+            from trouting.nets import selection_label
+            ttk.Checkbutton(f, text=selection_label(selection, left), variable=only).pack(anchor="w", pady=(0, 4))
         keep, sugg = tk.BooleanVar(value=False), tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Keep the tracks already on the board (route only what is missing)",
                         variable=keep).pack(anchor="w")
@@ -198,7 +203,8 @@ class UI:
                 messagebox.showerror(TITLE, str(e), parent=w)
                 return
             self._close(w, {"keep": keep.get(), "suggest": sugg.get(), "tries": n,
-                            "plane_cost": pc, "plane_layers": pl})
+                            "plane_cost": pc, "plane_layers": pl,
+                            "only": set(selection) if selection and only.get() else None})
         ttk.Button(btns, text="Cancel", command=lambda: self._close(w, None)).pack(side="right")
         ttk.Button(btns, text="Route", command=ok, default="active").pack(side="right", padx=8)
         w.bind("<Return>", lambda e: ok())
@@ -295,7 +301,7 @@ def route_once(k, board, ui, opts):
     work = tempfile.mkdtemp(prefix="trouting-")
     try:
         bj, rj = os.path.join(work, "board.json"), os.path.join(work, "result.json")
-        tk_ipc.dump_board(k, board, bj, rip_up=not opts["keep"])
+        tk_ipc.dump_board(k, board, bj, rip_up=not opts["keep"], only=opts.get("only"))
         ch = start_router(bj, rj, opts["tries"], opts["suggest"], opts.get("plane_cost"), opts.get("plane_layers"))
         if ui:
             if not ui.progress(ch):
@@ -313,7 +319,8 @@ def route_once(k, board, ui, opts):
             return None, None
         with open(rj, encoding="utf-8") as fh:
             res = json.load(fh)
-        new = tk_ipc.apply_routes(board, res["out"], rip_up=not opts["keep"], message="Trouting")
+        new = tk_ipc.apply_routes(board, res["out"], rip_up=not opts["keep"], message="Trouting",
+                                  only=opts.get("only"))
         return res, new
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -325,7 +332,8 @@ def main():
     board = k.get_board()
     ui = make_ui()
     try:
-        opts = ui.options(copper_layer_names(board)) if ui else {"keep": False, "suggest": False, "tries": 12}
+        opts = ui.options(copper_layer_names(board), *tk_ipc.selected_nets(board)) if ui else \
+            {"keep": False, "suggest": False, "tries": 12}
         if not opts:
             return
         while True:

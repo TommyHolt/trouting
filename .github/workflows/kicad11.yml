@@ -54,6 +54,14 @@ jobs:
           python trouting.py examples/demo/demo.kicad_pcb -o "$RUNNER_TEMP/demo-out.kicad_pcb" --no-suggest | tee "$RUNNER_TEMP/cli.log"
           test "${PIPESTATUS[0]}" = 0
           grep -q "KiCad DRC: 0 unconnected pads" "$RUNNER_TEMP/cli.log"
+      - name: Command line - only the USB nets of the routed demo, through the API server
+        run: |
+          cp examples/demo/demo.kicad_pro "$RUNNER_TEMP/demo-out.kicad_pro"
+          python trouting.py "$RUNNER_TEMP/demo-out.kicad_pcb" -o "$RUNNER_TEMP/nets-out.kicad_pcb" --nets "USB_D*" --no-suggest | tee "$RUNNER_TEMP/nets.log"
+          test "${PIPESTATUS[0]}" = 0
+          grep -q "routing only 4 nets: USB_DM, USB_DM_C, USB_DP, USB_DP_C" "$RUNNER_TEMP/nets.log"
+          grep -q "KiCad DRC: 0 unconnected pads (was 0)" "$RUNNER_TEMP/nets.log"
+          grep -q "no new violations" "$RUNNER_TEMP/nets.log"
       - name: Plugin pipeline on the stuck demo - route, suggest, move, route again
         run: |
           out="$RUNNER_TEMP/stuck-out.kicad_pcb"

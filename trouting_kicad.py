@@ -2,8 +2,8 @@
 """The KiCad half of Trouting: the only part that needs KiCad's Python (pcbnew).
 The router itself runs outside KiCad, on the JSON this writes.
 
-    python3 trouting_kicad.py dump  board.kicad_pcb board.json [--rip-up]
-    python3 trouting_kicad.py apply board.kicad_pcb routes.json out.kicad_pcb [--rip-up]
+    python3 trouting_kicad.py dump  board.kicad_pcb board.json [--rip-up] [--nets=SPEC]
+    python3 trouting_kicad.py apply board.kicad_pcb routes.json out.kicad_pcb [--rip-up] [--nets=SPEC]
     python3 trouting_kicad.py fills board.kicad_pcb fills.json      (debugging: KiCad's pour fill)
 
 dump:  everything the router needs, in mm, absolute board coordinates:
@@ -15,6 +15,9 @@ dump:  everything the router needs, in mm, absolute board coordinates:
 apply: adds the routed tracks and vias, refills the pours, saves to out.
        --rip-up first removes the unlocked tracks/vias and all teardrops, as dump
        left them out (KiCad can add teardrops again: Edit > Edit Teardrops).
+--nets=SPEC: only these nets are routed (as trouting's --nets): --rip-up takes up
+       only their copper, and dump lists them as "route_nets" ("nets_unmatched": the
+       parts of SPEC that named no net).
 """
 import json
 import os
@@ -187,7 +190,49 @@ def is_unlocked_copper(t):
     return not t.IsLocked()
 
 
-def dump(board, path, rip_up):
+def ripped(item, rip_up, only):
+    """Does rip-up take this track, via or teardrop up? only: the nets being routed (None: all)."""
+    return rip_up and (only is None or item.GetNetname() in only)
+
+
+def selected_nets(board):
+    """The nets of what is selected in the PCB editor, and the ones left out (see
+    trouting.nets.selection): selected tracks, vias, zones (not rule areas) and pads, and
+    the pads of selected footprints, without their supply and ground nets: those with a
+    power pin, a copper zone, or a power name or net class. KiCad's own nets on unused pins
+    (unconnected-...) have nothing to route and are left out. Returns (nets, left out)."""
+    from trouting.nets import is_power, selection
+    direct, of_parts, power = set(), set(), set()
+    for f in board.GetFootprints():
+        whole = f.IsSelected()
+        for p in f.Pads():
+            if p.GetNetCode() > 0 and (whole or p.IsSelected()):
+                (direct if p.IsSelected() else of_parts).add(p.GetNetname())
+                if p.GetPinType().startswith("power"):
+                    power.add(p.GetNetname())
+    for t in board.GetTracks():
+        if t.IsSelected() and t.GetNetCode() > 0:
+            direct.add(t.GetNetname())
+    for z in board.Zones():
+        if not z.GetIsRuleArea() and z.GetNetCode() > 0:
+            power.add(z.GetNetname())
+            if z.IsSelected():
+                direct.add(z.GetNetname())
+    if of_parts - direct - power:
+        classes = board_nets(board)
+        power |= {n for n in of_parts if is_power(n, classes.get(n))}
+    keep = lambda ns: {n for n in ns if not n.startswith("unconnected-(")}
+    return selection(keep(direct), keep(of_parts), power)
+
+
+def board_nets(board):
+    """{net name: net class name}, for picking nets by name or class."""
+    return {n: r["class"] for n, r in net_rules(board).items()}
+
+
+def dump(board, path, rip_up, only=None, unmatched=()):
+    """Write what the router needs to path. only: route only these (net names; None: all).
+    unmatched: the parts of --nets that named no net, passed on for the message."""
     cu = copper_layers(board)
     names = layer_names(board, cu)
     ds = board.GetDesignSettings()
@@ -278,7 +323,7 @@ def dump(board, path, rip_up):
     for f in board.GetFootprints():
         zones += [(z, f.GetReference()) for z in f.Zones()]      # these move with their footprint
     for z, zref in zones:
-        if rip_up and z.IsTeardropArea():
+        if z.IsTeardropArea() and ripped(z, rip_up, only):
             continue                 # teardrops belong to the tracks being ripped up
         zl = [n for l, n in zip(cu, names) if z.GetLayerSet().Contains(l)]
         if z.GetIsRuleArea():
@@ -297,7 +342,7 @@ def dump(board, path, rip_up):
                                "polys": polys(z.Outline()), "holes": holes(z.Outline())})
 
     for t in board.GetTracks():
-        if rip_up and is_unlocked_copper(t):
+        if is_unlocked_copper(t) and ripped(t, rip_up, only):
             continue
         if isinstance(t, pcbnew.PCB_VIA):
             top, bot = t.TopLayer(), t.BottomLayer()
@@ -334,6 +379,9 @@ def dump(board, path, rip_up):
     d["pads"].sort(key=lambda e: (e["ref"], e["num"], e["at"]))
     d["footprints"].sort(key=lambda e: e["ref"])
     d["dru"], d["netclasses"] = project_rules(board.GetFileName())
+    if only is not None:
+        d["route_nets"] = sorted(only)
+        d["nets_unmatched"] = list(unmatched)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(d, fh)
     say("dumped %d copper layers, %d footprints, %d pads, %d nets, %d tracks, %d vias%s"
@@ -360,27 +408,28 @@ def fills(board, path):
     say("%d filled pieces" % len(out))
 
 
-def apply(board, path, out, rip_up):
+def apply(board, path, out, rip_up, only=None):
     with open(path, encoding="utf-8") as fh:
         r = json.load(fh)
-    apply_routes(board, r, rip_up)
+    apply_routes(board, r, rip_up, only)
     board.Save(out)
     say("applied %d tracks, %d vias -> %s" % (len(r["tracks"]), len(r["vias"]), out))
 
 
-def apply_routes(board, r, rip_up):
+def apply_routes(board, r, rip_up, only=None):
     """Put routes {"tracks", "vias"} on the board (taking the unlocked copper off
-    first, with rip_up) and refill the zones. Returns the new items."""
+    first, with rip_up: only that of the nets in only, when given) and refill the zones. Returns
+    the new items."""
     new = []
     nets = {n.GetNetname(): n for n in board.GetNetsByNetcode().values()}
     lid = {board.GetLayerName(l): l for l in copper_layers(board)}
     if rip_up:
         for t in list(board.GetTracks()):
-            if is_unlocked_copper(t):
+            if is_unlocked_copper(t) and ripped(t, rip_up, only):
                 board.Delete(t)      # Delete, not Remove: KiCad 9 crashes later on removed items
         # the ripped-up tracks' teardrops (zones in KiCad 9) would be left as stray copper
         for z in list(board.Zones()):
-            if z.IsTeardropArea():
+            if z.IsTeardropArea() and ripped(z, rip_up, only):
                 board.Delete(z)
 
     def P(xy):
@@ -408,13 +457,18 @@ def apply_routes(board, r, rip_up):
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     rip = "--rip-up" in sys.argv
+    spec = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--nets=")), None)
     b = pcbnew.LoadBoard(args[1])
+    only, unmatched = None, []
+    if spec is not None:
+        from trouting.nets import pick_nets          # beside this script
+        only, unmatched = pick_nets(spec, board_nets(b))
     if args[0] == "dump":
-        dump(b, args[2], rip)
+        dump(b, args[2], rip, only, unmatched)
     elif args[0] == "fills":
         fills(b, args[2])
     elif args[0] == "apply":
-        apply(b, args[2], args[3], rip)
+        apply(b, args[2], args[3], rip, only)
     else:
         sys.exit(__doc__)
     # KiCad's bindings can crash while Python tears them down at exit; the work is

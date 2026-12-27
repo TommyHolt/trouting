@@ -48,7 +48,11 @@ Trouting can run from KiCad's PCB editor: a toolbar button routes the open
 board, and Ctrl+Z takes the routes out again. When the board can't be routed
 as placed, the result window lists the suggested moves, and "Make this move
 and route again" does just that. Its options window also takes a plane layer cost
-and the plane layers, as `--plane-cost` and `--plane-layers` do (see below).
+and the plane layers, as `--plane-cost` and `--plane-layers` do (see below). Select
+parts, pads or tracks before you start it, and it offers to route only their nets:
+the rest of the board stays as it is. A selected part brings its signals; its
+supply and ground nets (GND, +3V3 and the like) come along only when you select
+one of their tracks, pads or zones as well.
 
 To install it, download the `trouting-…-pcm.zip` from the
 [latest release](https://github.com/TommyHolt/trouting/releases/latest). In
@@ -130,10 +134,18 @@ Then:
 ./trouting.py board.kicad_pcb                      # route in place, keeps board.kicad_pcb.trouting-bak
 ./trouting.py board.kicad_pcb -o routed.kicad_pcb  # write somewhere else
 ./trouting.py board.kicad_pcb --keep-tracks        # keep the tracks already there, route the rest
+./trouting.py board.kicad_pcb --nets "USB_D*,/CLK" # route only these nets, leave the rest as it is
 ./trouting.py board.kicad_pcb --png routed.png     # also draw the result: front red, back blue, vias white
 ./trouting.py board.kicad_pcb --plane-cost 1000    # keep signal tracks off the plane layers where it can
 ./trouting.py board.kicad_pcb --plane-cost 1000 --plane-layers In1.Cu,In2.Cu   # ... naming the plane layers
 ```
+
+`--nets` takes net names separated by commas, with `*` and `?` as wildcards. A name
+matches with or without its sheet path (`USB_D+` is also `/mcu/USB_D+`), and
+`class:NAME` takes every net of a net class. Only those nets are ripped up and
+routed; every other net's tracks and vias stay exactly where they are, and its
+missing connections stay missing. With `--keep-tracks` as well, the chosen nets keep
+their tracks too, and only what they lack is routed.
 
 On Windows, run it as `python trouting.py …`. On macOS, `python3 trouting.py …`
 keeps the Mac awake while it routes (it uses `caffeinate`).
