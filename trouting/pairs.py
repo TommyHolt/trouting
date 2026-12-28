@@ -33,14 +33,15 @@ def _centre(pads):
     return (sum(q["at"][0] for q in pads) / len(pads), sum(q["at"][1] for q in pads) / len(pads))
 
 
-SERIES_NEAR = 5.0                                # (mm: the two parts of a pair's series resistors)
+SERIES_NEAR = 5.0                       # (mm: a pair's two series resistors, or test points)
 
 
 def find_pairs(d):
     """The pairs to route side by side: [{"p", "n", "ends", "refs", "of"}]. ends: where
     the pair starts and stops, each a list of (part, net) whose pads make that end:
     a part with pads of both nets (a connector, an ESD chip, the chip), or two parts
-    side by side in series, one in each net (a pair's series resistors). At least two
+    side by side, one in each net: in series (a pair's series resistors), or test
+    points. At least two
     ends, else there's nothing to run side by side. refs: the ends' names, for the log.
 
     The nets beyond a pair's series parts are a pair too (often ones KiCad named
@@ -64,9 +65,12 @@ def find_pairs(d):
                 and (only is None or m in only))
 
     def beyond(ref, m):
-        """Part ref in series on net m (two pads, the other on another net): that net."""
+        """Part ref in series on net m (two pads, the other on another net): that net;
+        a part with pads of m only (a test point): ""; else None."""
         ps = by_ref.get(ref, [])
         other = {q["net"] for q in ps} - {m}
+        if not other:
+            return ""
         if len(ps) == 2 and len(other) == 1:
             return next(iter(other))
         return None
@@ -78,11 +82,12 @@ def find_pairs(d):
         cand = []
         for a in rp:
             xa = beyond(a, p)
-            if a in rn or not xa:
+            if a in rn or xa is None:
                 continue
             for b in rn:
                 xb = beyond(b, n)
-                if b in rp or not xb or xb == xa:
+                # (two in series, or two test points: not one of each)
+                if b in rp or xb is None or bool(xa) != bool(xb) or (xa and xb == xa):
                     continue
                 dd = math.dist(_centre(by_ref[a]), _centre(by_ref[b]))
                 if dd <= SERIES_NEAR:
@@ -93,7 +98,8 @@ def find_pairs(d):
                 continue
             used |= {a, b}
             ends.append([(a, p), (b, n)])
-            further[(xa, xb)] = (a, b)
+            if xa:
+                further[(xa, xb)] = (a, b)
         return ends, further
 
     out, seen, todo = [], set(), []

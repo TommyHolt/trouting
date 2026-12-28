@@ -161,8 +161,8 @@ pair router uses them; never under the clearance). Trouting first finds a way fo
 the two together, as one track as wide as both, between the parts that have pads of
 both nets (a connector, an ESD chip, the chip) or a part in series in each, side by
 side (series resistors; the nets beyond them, often ones KiCad named itself, are run
-as a pair as well, at the same width and gap); then it routes the board as usual,
-with each net drawn to its own line beside that way. Near the parts they leave their
+as a pair as well, at the same width and gap) or a test point in each, side by side;
+then it routes the board as usual, with each net drawn to its own line beside that way. Near the parts they leave their
 lines to reach their pads. The log says, for each pair, how long each net came out
 and how far the two run side by side. Supply pairs (`B+`/`B-`), poured nets and nets
 with tracks already stay as they are. In the plugin, a tick box (there when the

@@ -128,6 +128,12 @@ sp = {(p["p"], p["n"]): (p["refs"], p["of"]) for p in find_pairs(ds)}
 check("through series resistors: the pair, from the resistors to the chip", sp.get(("D+", "D-")), (["U1", "R3+R4"], None))
 check("and the nets beyond them, KiCad's own names (not the pull-up's 3V3)",
       sp.get(("Net-(J1-D+-Pad3)", "Net-(J1-D--Pad2)")), (["J1", "R3+R4"], ("D+", "D-")))
+dt = pair_board()
+dt["pads"] = [q for q in dt["pads"] if q["ref"] not in ("R1", "U1")]
+dt["pads"] += [dict(dt["pads"][0], ref="TP1", num="1", net="D+", at=[30, 20.6]),
+               dict(dt["pads"][0], ref="TP2", num="1", net="D-", at=[30, 19.4])]
+check("two test points side by side, one in each net: an end",
+      [p["refs"] for p in find_pairs(dt)], [["J1", "TP1+TP2"]])
 ds["netclasses"]["USB"] = {"dp_width": 0.3, "dp_gap": 0.15}
 lanes_s, widths_s, pairs_s, notes_s = route_pairs(ds, print)
 check("the nets beyond take the pair's width", widths_s.get("Net-(J1-D+-Pad3)"), 0.3)
