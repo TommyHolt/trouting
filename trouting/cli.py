@@ -187,8 +187,12 @@ _BOARD = None
 _PNG_DIR = None                                  # set when --png is asked for: each setup draws its result here
 DEFAULT_MINUTES = None                           # the routing's time, all setups together (None: no limit)
 _UNTIL = None                                    # when the routing has to be done (time.time()), or None
-_STOP = None                                     # file the setups read when to stop: work budget, not before (time.time())
+_STOP = None                                     # file the setups read when to stop: work budget, not before (time.time());
+                                                 # after it, a slot per setup where it says how it's getting on
 _STOP_MM = None
+_SLOT = None                                     # this worker's setup: its slot in _STOP
+SLOT = struct.Struct("<iiii")                    # round (0: the rounds are over), nets routed in it, nets to route in it,
+                                                 # nets in a fight after the round before (-1: none yet)
 
 
 class _Stopped(Exception):
@@ -202,10 +206,25 @@ def _check_stop(work):
     if _STOP_MM is None:
         import mmap
         with open(_STOP, "r+b") as fh:
-            _STOP_MM = mmap.mmap(fh.fileno(), 16)
+            _STOP_MM = mmap.mmap(fh.fileno(), 0)
     budget, not_before = struct.unpack_from("<dd", _STOP_MM, 0)
     if budget > 0 and work > budget and time.time() > not_before:
         raise _Stopped()
+
+
+def _progress(rnd, done, todo, fights):
+    """The router's progress, into this setup's slot (the parent reads it to say how
+    the setups are getting on)."""
+    _check_stop(-1)                                  # (maps the file; work -1 never stops)
+    if _SLOT is not None and len(_STOP_MM) >= 16 + SLOT.size * (_SLOT + 1):
+        SLOT.pack_into(_STOP_MM, 16 + SLOT.size * _SLOT, rnd, done, todo, fights)
+
+
+def _route_slot(item):
+    """_route for setup item = (its slot, the setup)."""
+    global _SLOT
+    _SLOT = item[0]
+    return _route(item[1])
 
 
 def _route(setup):
@@ -218,6 +237,8 @@ def _route(setup):
         # negotiation (the endgame and the clean-up), at least a minute
         o.max_secs = max(60.0, 0.9 * (_UNTIL - time.time()))
     o.log = lambda *a: None
+    if _STOP:
+        o.on_progress = _progress
     t = time.time()
     from . import core
     core.WORK, core.ON_SEARCH = 0, _check_stop if _STOP else None
@@ -323,19 +344,67 @@ def portfolio(tries, plane_cost=None):
     return [(v, plane_cost) for v in dict.fromkeys(v for v, _ in SETUPS)][:tries]
 
 
-def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default", plane_cost=None):
+def lay_pairs(board_json, log):
+    """Differential pairs side by side (see pairs.py): a copy of the dumped board with
+    each pair's lines (lanes) and track width, and the pairs; no pairs: (board_json, [])."""
+    from .pairs import route_pairs
+    t = time.time()
+    with open(board_json, encoding="utf-8") as fh:
+        d = json.load(fh)
+    lanes, widths, pairs, notes = route_pairs(d, log)
+    if not pairs:
+        return board_json, []
+    log("differential pairs (%.1fs):" % (time.time() - t))
+    for note in notes:
+        log("  " + note)
+    if not lanes:
+        return board_json, []
+    d["lanes"] = lanes
+    for m, w in widths.items():
+        d["nets"][m]["width"] = w
+    out = os.path.splitext(board_json)[0] + "-pairs.json"
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump(d, fh)
+    return out, pairs
+
+
+def status_line(slots, done, total, secs):
+    """One line on how the routing is getting on: slots, each running setup's
+    (round, nets routed in it, nets to route in it, nets in a fight)."""
+    head = "  routing: %d of %d setups done" % (done, total)
+    tail = " (%d:%02d)" % divmod(int(secs), 60)
+    fought = [s for s in slots if s[0] > 1 and s[3] >= 0]
+    if fought:
+        r = min(fought, key=lambda s: (s[3], -s[0]))
+        return head + "; round %d, %d net%s still in a fight" % (r[0], r[3], "" if r[3] == 1 else "s") + tail
+    first = [s for s in slots if s[0] == 1 and s[2]]
+    if first:
+        r = max(first, key=lambda s: s[1] / s[2])
+        return head + "; first round: %d of %d nets routed" % (r[1], r[2]) + tail
+    if any(s[0] == 0 and s[2] == 0 and s[3] >= 0 for s in slots):
+        return head + "; tidying up a finished one" + tail
+    return head + tail
+
+
+def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default", plane_cost=None, pairs=True,
+                    progress=30.0):
     """Route the board with tries setups, jobs at a time; the best result. minutes:
     the time they get all together (each stops when it's up and keeps its best
     try; "default": DEFAULT_MINUTES, None or 0: no limit). plane_cost: the cost of
-    a track on a plane layer, for every setup (None: each setup's own)."""
+    a track on a plane layer, for every setup (None: each setup's own). pairs: lay
+    the differential pairs side by side first. progress: while no setup finishes,
+    say how they are getting on every this many seconds (None: never)."""
     t = time.time()
+    laid = []
+    if pairs:
+        board_json, laid = lay_pairs(board_json, log)
     if minutes == "default":
         minutes = DEFAULT_MINUTES
     until = t + 60.0 * minutes if minutes else None
     # when a setup routes everything, the others may take three times the search steps
     # it took (the same on any machine), and at least 20 s more
     fd, stop = tempfile.mkstemp(prefix="trouting-stop-")
-    os.write(fd, struct.pack("<dd", 0.0, 0.0))
+    os.write(fd, struct.pack("<dd", 0.0, 0.0) + SLOT.pack(-1, 0, 0, -1) * max(1, tries))
     os.close(fd)
     _init_route(board_json, png_dir, until)
     log("board read: %d x %d cells x %d layers, %d nets to join (%.1fs)"
@@ -364,7 +433,19 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
     _init_route(board_json, png_dir, until, stop)
     try:
         # forked workers share the board read above; spawned ones read it again
-        for res in pmap(_route, setups, n_jobs, init=_init_route, initargs=(board_json, png_dir, until, stop)):
+        t_route, finished = time.time(), set()
+
+        def tick():
+            with open(stop, "rb") as fh:
+                raw = fh.read()
+            slots = [SLOT.unpack_from(raw, 16 + SLOT.size * i) for i in range(len(setups))
+                     if i not in finished and len(raw) >= 16 + SLOT.size * (i + 1)]
+            log(status_line([x for x in slots if x[0] >= 0], len(finished), len(setups), time.time() - t_route))
+
+        for res in pmap(_route_slot, list(enumerate(setups)), n_jobs, init=_init_route,
+                        initargs=(board_json, png_dir, until, stop), tick=tick if progress else None,
+                        every=progress or 10.0):
+            finished.add(setups.index(res["setup"]))
             if res.get("stopped"):
                 stopped += 1
                 continue
@@ -392,7 +473,13 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
     if stopped:
         log("  (stopped %d setups: a full route is in, and they had three times its search steps)" % stopped)
     results.sort(key=lambda r: (r["unrouted"], r["vias"], r["length"]))
-    return results[0]
+    best = results[0]
+    if laid:
+        from .pairs import report
+        log("differential pairs as routed:")
+        for line in report(best["out"], laid):
+            log("  " + line)
+    return best
 
 
 def main(argv=None):
@@ -410,6 +497,9 @@ def main(argv=None):
                     help="route only these nets, comma-separated, with * and ? as wildcards; a name "
                          "matches with or without its sheet path, class:NAME takes a net class "
                          "(\"USB_D*,/CLK,class:Power\"). The other nets' tracks stay as they are")
+    ap.add_argument("--no-pairs", action="store_true",
+                    help="route differential pairs (USB_D+/USB_D-, LVDS_P0/LVDS_N0, USB_DP/USB_DM) as two "
+                         "nets like any other, instead of side by side at their net class's pair width and gap")
     ap.add_argument("--tries", type=int, default=len(SETUPS), metavar="N",
                     help="router setups to try, best result kept (1-%d, default %%(default)s)" % len(SETUPS))
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, metavar="N",
@@ -468,7 +558,8 @@ def main(argv=None):
         before, before_unc = drc(cli, w_src, work, "before")
 
         best = route_portfolio(j, a.tries, a.jobs, log, work if a.png else None,
-                               "default" if a.max_minutes is None else a.max_minutes, a.plane_cost)
+                               "default" if a.max_minutes is None else a.max_minutes, a.plane_cost,
+                               pairs=not a.no_pairs)
         routes = os.path.join(work, "routes.json")
         with open(routes, "w", encoding="utf-8") as fh:
             json.dump(best["out"], fh)

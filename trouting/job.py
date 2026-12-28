@@ -50,6 +50,7 @@ def main(argv=None):
     ap.add_argument("--tries", type=int, default=len(cli.SETUPS))
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--no-suggest", action="store_true")
+    ap.add_argument("--no-pairs", action="store_true", help="as trouting's --no-pairs")
     ap.add_argument("--plane-cost", type=float, metavar="C", help="as trouting's --plane-cost")
     ap.add_argument("--plane-layers", metavar="L1,L2", help="as trouting's --plane-layers")
     ap.add_argument("--parent-pid", type=int, metavar="PID",
@@ -67,7 +68,8 @@ def main(argv=None):
             cli.set_plane_layers(a.board_json, a.plane_layers, log)
         except ValueError as e:
             sys.exit("Plane layers: %s" % e)
-    best = cli.route_portfolio(a.board_json, a.tries, a.jobs, log, plane_cost=a.plane_cost)
+    best = cli.route_portfolio(a.board_json, a.tries, a.jobs, log, plane_cost=a.plane_cost, pairs=not a.no_pairs,
+                               progress=5.0)          # (the plugins show the last line: often)
     b = cli._BOARD
     res = {"out": best["out"], "setup": best["setup"], "hot": best["hot"], "suggestions": []}
     log("best: %d unrouted, %d vias (%.0fs)" % (best["unrouted"], best["vias"], time.time() - t0))

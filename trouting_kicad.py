@@ -73,7 +73,8 @@ def local_clearance(item):
 
 def project_rules(pcb_path):
     """The board's custom rules (.kicad_dru text, or None) and its net classes from
-    the .kicad_pro: {name: {"clearance", "width", "via_d", "via_drill"}} (mm)."""
+    the .kicad_pro: {name: {"clearance", "width", "via_d", "via_drill", "dp_width",
+    "dp_gap"}} (mm; the last two: its differential pairs' track width and gap)."""
     base = os.path.splitext(pcb_path)[0] if pcb_path else None
     dru, classes = None, {}
     if base and os.path.exists(base + ".kicad_dru"):
@@ -88,7 +89,8 @@ def project_rules(pcb_path):
                 for c in json.load(fh)["net_settings"]["classes"]:
                     classes[c["name"]] = {k: round(float(c[j]), 5) for k, j in
                                           (("clearance", "clearance"), ("width", "track_width"),
-                                           ("via_d", "via_diameter"), ("via_drill", "via_drill")) if c.get(j)}
+                                           ("via_d", "via_diameter"), ("via_drill", "via_drill"),
+                                           ("dp_width", "diff_pair_width"), ("dp_gap", "diff_pair_gap")) if c.get(j)}
         except Exception:
             pass
     return dru, classes

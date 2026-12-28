@@ -69,6 +69,18 @@ def step_reach(d, via_a, via_b, res):
     return math.sqrt(max(worst, 1) - 0.5)
 
 
+def lane_cells(b, l, xy):
+    """The cells (nodes on layer l) a polyline in mm runs through, 8-connected."""
+    out = []
+    for (x0, y0), (x1, y1) in zip(xy, xy[1:]):
+        k = max(1, int(math.ceil(math.hypot(x1 - x0, y1 - y0) / (b.res / 4))))
+        for t in np.linspace(0.0, 1.0, k + 1):
+            x, y = b.to_cell(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+            if 0 <= x < b.W and 0 <= y < b.H:
+                out.append(l * b.WH + y * b.W + x)
+    return np.unique(np.array(out, np.int32))
+
+
 def point_to_step(x, y, x0, y0, x1, y1):
     """Distance from the points (x, y) to the step (x0, y0) - (x1, y1); a step may be a point."""
     dx, dy = x1 - x0, y1 - y0
@@ -97,6 +109,8 @@ class Options:
     neck_switch = 6.0        # cells of track a change of width costs (else it flickers wide-narrow-wide)
     hmul = 1.0               # weight on A*'s estimate (1: exact shortest paths; more: faster, a little longer)
     turn_cost = 0.3          # cells a change of direction costs (against needless zig-zags)
+    on_progress = None       # called as on_progress(round, nets routed in it, nets to route in it, nets in a fight after the last round; -1: none yet); round 0: the rounds are over
+    lane_cost = 0.3          # a step along a differential pair's line costs this much of a plain one
     spoke_cost = 0.0         # extra cost per step across a thermal pad's spoke and where it lands
                              # (up front, for every pad; 0: off, starved pads are fed after routing)
     min_spokes = 2           # KiCad's zone minimum spoke count
@@ -151,13 +165,16 @@ class Router:
         h2h = b.h2h
         # (tight: see find_tight; the shapes of tight nets are classes of their own, whose distances are exact)
         self.tight = self.find_tight()
+        # differential pairs' nets too: their lines are the gap apart, nothing to spare
+        lane_nets = {b.ni[x["net"]] for x in b.d.get("lanes", []) if x["net"] in b.ni}
+        self.exact = set(self.tight) | lane_nets
         tcls = set()
         for n, r in enumerate(rules):
-            tcls.add((r["width"], b.cc[n], n in self.tight))
+            tcls.add((r["width"], b.cc[n], n in self.exact))
             if self.neck_w[n]:
-                tcls.add((self.neck_w[n], b.cc[n], n in self.tight))
+                tcls.add((self.neck_w[n], b.cc[n], n in self.exact))
         self.tcls = sorted(tcls) or [(0.25, 0, False)]
-        self.vcls = sorted({(r["via_d"], r["via_drill"], b.cc[n], n in self.tight) for n, r in enumerate(rules)}) or [(0.6, 0.3, 0, False)]
+        self.vcls = sorted({(r["via_d"], r["via_drill"], b.cc[n], n in self.exact) for n, r in enumerate(rules)}) or [(0.6, 0.3, 0, False)]
         T = len(self.tcls)
         self.K = T + len(self.vcls)
         # (kind, half size, drill radius, clearance class, tight) of each class
@@ -181,7 +198,7 @@ class Router:
         for n, r in enumerate(rules):
             c = b.cc[n]
             w2 = self.neck_w[n] or r["width"]
-            x = n in self.tight
+            x = n in self.exact
             tw, tn = ("t", r["width"] / 2, 0.0, c, x), ("t", w2 / 2, 0.0, c, x)
             vs = ("v", r["via_d"] / 2, r["via_drill"] / 2, c, x)
             self.per.append({
@@ -211,6 +228,13 @@ class Router:
         for n, (cells, _) in self.tight.items():
             self.own[n] = np.union1d(self.own[n], cells[0])
         self.novia = {n: np.unique(np.concatenate([t["novia"] for t in b.terminals[n]])) for n in self.nets}
+        # differential pairs: each net's line beside the other's (pairs.py), which it keeps to
+        self.lanes = {}
+        for ln in b.d.get("lanes", []):
+            n, l = b.ni.get(ln["net"]), b.li.get(ln["layer"])
+            if n is not None and n in self.nets and l is not None:
+                c = lane_cells(b, l, ln["xy"])
+                self.lanes[n] = np.union1d(self.lanes[n], c) if n in self.lanes else c
         self.via_pads = self.exposed_pads()
         # where a narrowed track lies inside its own copper
         self.own2 = {}
@@ -813,7 +837,8 @@ class Router:
                                    kt2=p["kt2"], thr2=p["thr2"], own2=self.own2.get(n),
                                    neck_cost=self.o.neck_cost if self.neck_w[n] else 0.0,
                                    neck_switch=self.o.neck_switch, turn_cost=self.o.turn_cost,
-                                   neck=self.neck_cells.get(n), hmul=self.o.hmul)
+                                   neck=self.neck_cells.get(n), hmul=self.o.hmul,
+                                   lane=self.lanes.get(n), lane_mult=self.o.lane_cost)
             if path is None:
                 return None
             bad = self.close_vias(n, path)
@@ -1119,8 +1144,11 @@ class Router:
         wait = None              # (cells, round) the patience counts from: the last clearly calmer round
         self.out_of_time = False
         self.stalled = False
+        last_bad = -1
         for rnd in range(1, o.max_rounds + 1):
-            for n in todo:
+            for k, n in enumerate(todo):
+                if o.on_progress:
+                    o.on_progress(rnd, k, len(todo), last_bad)
                 old = self.paths.get(n, [])
                 kept, keep = old, False
                 if n in self.plane_mask and old and hot_xy is not None:
@@ -1146,6 +1174,7 @@ class Router:
                     bad[n] = 1                       # cut off from its plane: route it again
                     o.log("  %s: a stub is cut off from the plane, again" % b.net_names[n])
             self.history.append((rnd, len(bad), sum(bad.values())))
+            last_bad = len(bad)
             self.fights.append(sorted(bad))
             o.log("round %2d: %3d nets rerouted, %3d still in a fight (%d cells)  %.0fs"
                   % (rnd, len(todo), len(bad), sum(bad.values()), time.time() - t0))
@@ -1187,6 +1216,8 @@ class Router:
             pres = min(pres * o.pres_mult, o.pres_max)
             hot_xy = self.near_mask(np.concatenate(hot), o.neighbour)
             todo = sorted(set(bad) | self.near_nets(hot_xy), key=span)
+        if o.on_progress:
+            o.on_progress(0, 0, 0, last_bad)
         self.settle()
         return self
 

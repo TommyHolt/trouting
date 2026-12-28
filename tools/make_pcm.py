@@ -35,12 +35,13 @@ from trouting import __version__  # noqa: E402
 META = {
     "$schema": "https://go.kicad.org/pcm/schemas/v1",
     "name": "Trouting",
-    "description": "Autorouter: routes every net at once and suggests parts to move when a board won't route.",
+    "description": "Autorouter: routes every net at once, keeps differential pairs side by side, and suggests parts to move when a board won't route.",
     "description_full": (
         "Trouting (short for Tommy's routing) routes the open board from the PCB editor. It routes every "
         "net at once with negotiated congestion, stitches GND into its pour with short tracks and vias, "
         "uses the board's own net classes and rules, and puts the result in the open board (Ctrl+Z undoes it). "
-        "When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
+        "It can route only the nets you select, runs differential pairs side by side at their net class's pair "
+        "width and gap, and shows how far it has got while it works. When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
         "checked by routing the board with it.\n\nOn first use it installs numpy, scipy and shapely into its "
         "own folder with KiCad's pip (it asks first). %s."),
     "identifier": "com.github.tommyholt.trouting",
@@ -58,7 +59,8 @@ FULL_IPC = (
     "Trouting (short for Tommy's routing) routes the open board from the PCB editor. It routes every "
     "net at once with negotiated congestion, stitches GND into its pour with short tracks and vias, "
     "uses the board's own net classes and rules, and puts the result in the open board (Ctrl+Z undoes it). "
-    "When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
+    "It can route only the nets you select, runs differential pairs side by side at their net class's pair "
+    "width and gap, and shows how far it has got while it works. When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
     "checked by routing the board with it.\n\nKiCad installs numpy, scipy, shapely and kicad-python into "
     "the plugin's own Python environment. %s.")
 

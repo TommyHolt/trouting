@@ -54,6 +54,10 @@ the rest of the board stays as it is. A selected part brings its signals; its
 supply and ground nets (GND, +3V3 and the like) come along only when you select
 one of their tracks, pads or zones as well.
 
+While it routes, its progress window says how far the setups have got (the round,
+and how many nets are still in a fight over room). Each run's log is saved next to
+the board as `trouting.log`; the result window says where.
+
 To install it, download the `trouting-…-pcm.zip` from the
 [latest release](https://github.com/TommyHolt/trouting/releases/latest). In
 KiCad, open **Plugin and Content Manager > Install from File**, pick the zip,
@@ -135,6 +139,7 @@ Then:
 ./trouting.py board.kicad_pcb -o routed.kicad_pcb  # write somewhere else
 ./trouting.py board.kicad_pcb --keep-tracks        # keep the tracks already there, route the rest
 ./trouting.py board.kicad_pcb --nets "USB_D*,/CLK" # route only these nets, leave the rest as it is
+./trouting.py board.kicad_pcb --no-pairs           # differential pairs as two nets like any other
 ./trouting.py board.kicad_pcb --png routed.png     # also draw the result: front red, back blue, vias white
 ./trouting.py board.kicad_pcb --plane-cost 1000    # keep signal tracks off the plane layers where it can
 ./trouting.py board.kicad_pcb --plane-cost 1000 --plane-layers In1.Cu,In2.Cu   # ... naming the plane layers
@@ -146,6 +151,26 @@ matches with or without its sheet path (`USB_D+` is also `/mcu/USB_D+`), and
 routed; every other net's tracks and vias stay exactly where they are, and its
 missing connections stay missing. With `--keep-tracks` as well, the chosen nets keep
 their tracks too, and only what they lack is routed.
+
+### Differential pairs
+
+Two nets KiCad would take as a pair (`USB_D+`/`USB_D-`, `LVDS_P0`/`LVDS_N0`, also
+`USB_DP`/`USB_DM`) are routed side by side, at the pair width and gap of their net
+class (the DP Width and DP Gap in KiCad's Board Setup > Net Classes, as KiCad's own
+pair router uses them; never under the clearance). Trouting first finds a way for
+the two together, as one track as wide as both, between the parts that have pads of
+both nets (a connector, an ESD chip, the chip) or a part in series in each, side by
+side (series resistors; the nets beyond them, often ones KiCad named itself, are run
+as a pair as well, at the same width and gap); then it routes the board as usual,
+with each net drawn to its own line beside that way. Near the parts they leave their
+lines to reach their pads. The log says, for each pair, how long each net came out
+and how far the two run side by side. Supply pairs (`B+`/`B-`), poured nets and nets
+with tracks already stay as they are. In the plugin, a tick box (there when the
+board has pairs) turns it off; on the command line, `--no-pairs`.
+
+The pair is coupled, not length-matched: on the boards it was tried on, the two nets
+came out within 0 to 5 mm of each other's length, but nothing evens them out. The
+log gives the difference; check it against what the interface allows.
 
 On Windows, run it as `python trouting.py …`. On macOS, `python3 trouting.py …`
 keeps the Mac awake while it routes (it uses `caffeinate`).
@@ -262,7 +287,8 @@ What it doesn't do yet:
 - **Some custom rules are left to KiCad's DRC:** `disallow`, zone connection
   and thermal reliefs, length and skew, differential pairs and via counts.
   Trouting doesn't route by them; KiCad's DRC still checks them after routing.
-- **Differential pairs and length matching** are not supported.
+- **Length matching** is not done, nor pairs that change layer: a pair runs side by side on
+  one layer, and a via the router needs on the way is each net's own.
 - **Placement suggestions move one part at a time.** A board that needs two
   parts moved gets the move that helps most, and you run it again.
 
@@ -279,6 +305,7 @@ Bug reports with a board attached are the most useful thing you can send.
 | `trouting/core.c` | A* search and the occupancy bookkeeping, in C. |
 | `trouting/router.py` | The negotiated-congestion rounds, GND stitching, the pour model, thermal checks, and rip-up and repair. |
 | `trouting/cli.py` | The command: runs the setups in parallel, applies the best, runs DRC before and after. |
+| `trouting/pairs.py` | Differential pairs: the way for each pair, as one wide track, and the two lines beside it the nets are drawn to. |
 | `trouting/suggest.py` | Placement suggestions: moves near the trouble, screened by the ratsnest, checked by routing. |
 | `trouting/parallel.py` | The worker processes: fork and pipes on Linux (KiCad's snap doesn't allow the semaphores `multiprocessing` needs), a spawn pool on Windows and macOS. |
 | `trouting/job.py`, `plugin/` | The KiCad plugin: the dialogs, and the router run as a job of its own. |

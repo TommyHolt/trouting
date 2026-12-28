@@ -154,10 +154,11 @@ class Child:
 
 # ---- the routing itself (no dialogs: the test drives this directly) ----
 def route_board(board, py, keep_tracks=False, suggest=True, tries=12, poll=lambda lines: True,
-                plane_cost=None, plane_layers=None, only=None):
+                plane_cost=None, plane_layers=None, only=None, pairs=True):
     """Route `board` in place. plane_cost, plane_layers: as trouting's --plane-cost and
     --plane-layers (None: as without them). only: route only these nets (names), the
-    others stay as they are (None: all). Returns (result dict, new items), or (None,
+    others stay as they are (None: all). pairs: differential pairs side by side (False:
+    as trouting's --no-pairs). Returns (result dict, new items), or (None,
     log lines) if cancelled or failed."""
     work = tempfile.mkdtemp(prefix="trouting-")
     try:
@@ -168,16 +169,21 @@ def route_board(board, py, keep_tracks=False, suggest=True, tries=12, poll=lambd
                "--parent-pid", str(os.getpid())]           # this is KiCad's process: stop when it's gone
         if not suggest:
             cmd.append("--no-suggest")
+        if not pairs:
+            cmd.append("--no-pairs")
         if plane_cost is not None:
             cmd += ["--plane-cost", str(plane_cost)]
         if plane_layers is not None:
             cmd += ["--plane-layers", plane_layers]
         ch = Child(cmd)
         rc = ch.wait(poll)
+        ch.new_lines()
+        log = trouting.save_log(board.GetFileName(), ch.lines + ([] if rc == 0 else ["(cancelled)" if rc is None else "(stopped)"]))
         if rc != 0 or not os.path.exists(rj):
-            return None, ch.lines
+            return None, ch.lines + (["", "The full log: " + log] if log else [])
         with open(rj, encoding="utf-8") as fh:
             res = json.load(fh)
+        res["log"] = log
         new = trouting_kicad.apply_routes(board, res["out"], rip_up=not keep_tracks, only=only)
         return res, new
     finally:
@@ -236,18 +242,20 @@ class TroutingPlugin(pcbnew.ActionPlugin):
             return
 
         sel, left = trouting_kicad.selected_nets(board)
+        from trouting.nets import pair_names
         opts = OptionsDialog(parent, trouting_kicad.layer_names(board, trouting_kicad.copper_layers(board)),
-                             sel, left)
+                             sel, left, pair_names(trouting_kicad.board_nets(board)))
         if opts.ShowModal() != wx.ID_OK:
             opts.Destroy()
             return
         keep, sugg, tries = opts.keep.GetValue(), opts.suggest.GetValue(), opts.tries.GetValue()
         planes = opts.planes
         only = sel if opts.only and opts.only.GetValue() else None
+        pairs = not opts.pairs or opts.pairs.GetValue()
         opts.Destroy()
 
         while True:
-            res, new = self.run_router(parent, board, py, keep, sugg, tries, planes, only)
+            res, new = self.run_router(parent, board, py, keep, sugg, tries, planes, only, pairs)
             if res is None:
                 return
             pcbnew.Refresh()
@@ -266,7 +274,7 @@ class TroutingPlugin(pcbnew.ActionPlugin):
             move_part(board, pick)
             pcbnew.Refresh()
 
-    def run_router(self, parent, board, py, keep, sugg, tries, planes=(None, None), only=None):
+    def run_router(self, parent, board, py, keep, sugg, tries, planes=(None, None), only=None, pairs=True):
         import wx
         prog = wx.ProgressDialog("Trouting", "Reading the board...", maximum=100, parent=parent,
                                  style=wx.PD_APP_MODAL | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME)
@@ -280,7 +288,7 @@ class TroutingPlugin(pcbnew.ActionPlugin):
             return go
         try:
             res, new = route_board(board, py, keep_tracks=keep, suggest=sugg, tries=tries, poll=poll,
-                                   plane_cost=planes[0], plane_layers=planes[1], only=only)
+                                   plane_cost=planes[0], plane_layers=planes[1], only=only, pairs=pairs)
         finally:
             prog.Destroy()
         if res is None:
@@ -326,7 +334,7 @@ def _dialogs():
     import wx
 
     class OptionsDialog(wx.Dialog):
-        def __init__(self, parent, board_layers, selection=(), left=()):
+        def __init__(self, parent, board_layers, selection=(), left=(), pairs=()):
             super().__init__(parent, title="Trouting")
             self.board_layers = board_layers
             self.planes = (None, None)
@@ -340,6 +348,13 @@ def _dialogs():
                 self.only = wx.CheckBox(self, label=selection_label(selection, left))
                 self.only.SetValue(True)
                 s.Add(self.only, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+            # differential pairs on the board: side by side, unless unticked
+            self.pairs = None
+            if pairs:
+                from trouting.nets import pairs_label
+                self.pairs = wx.CheckBox(self, label=pairs_label(pairs))
+                self.pairs.SetValue(True)
+                s.Add(self.pairs, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
             self.keep = wx.CheckBox(self, label="Keep the tracks already on the board (route only what is missing)")
             self.suggest = wx.CheckBox(self, label="If it doesn't route fully, look for parts to move or rotate")
             self.suggest.SetValue(True)
@@ -399,6 +414,8 @@ def _dialogs():
                 s.Add(wx.StaticText(self, label="No single move or rotation of a nearby part made it route better."),
                       0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
             s.Add(wx.StaticText(self, label="Run the DRC to check the result."), 0, wx.LEFT | wx.RIGHT, 12)
+            if res.get("log"):
+                s.Add(wx.StaticText(self, label="The full log: " + res["log"]), 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
             btns = wx.BoxSizer(wx.HORIZONTAL)
             if self.sugg:
                 b = wx.Button(self, self.MOVE_AND_ROUTE, "Make this move and route again")

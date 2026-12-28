@@ -97,20 +97,31 @@ def use_fork():
     return hasattr(os, "fork") and sys.platform != "darwin" and not os.environ.get("TROUTING_SPAWN")
 
 
-def pmap(fn, items, jobs, deadline=lambda: None, init=None, initargs=()):
+def pmap(fn, items, jobs, deadline=lambda: None, init=None, initargs=(), tick=None, every=10.0):
     """Yield fn(item) for each item, in the order they finish, at most `jobs` at
     once. init(*initargs) prepares the workers (sets the globals fn reads); fn,
     init and the items must be picklable (module-level functions) for spawn.
     deadline() is asked again and again: a time.time() after which the workers
-    still running are stopped (raises Timeout), or None."""
+    still running are stopped (raises Timeout), or None. tick(): called every
+    `every` seconds while none finishes (to say how they are getting on)."""
     if use_fork():
         if init:
             init(*initargs)
-        return _pmap_fork(fn, items, jobs, deadline)
-    return _pmap_spawn(fn, items, jobs, deadline, init, initargs)
+        return _pmap_fork(fn, items, jobs, deadline, tick, every)
+    return _pmap_spawn(fn, items, jobs, deadline, init, initargs, tick, every)
 
 
-def _pmap_fork(fn, items, jobs, deadline):
+def _wait(deadline, tick, every):
+    """How long to wait for a result: (seconds or None for ever, True if that is the
+    deadline's)."""
+    dl = deadline()
+    left = None if dl is None else max(0.0, dl - time.time())
+    if tick is not None and (left is None or every < left):
+        return every, False
+    return left, True
+
+
+def _pmap_fork(fn, items, jobs, deadline, tick=None, every=10.0):
     import select
     import signal
     pending = list(items)
@@ -137,11 +148,13 @@ def _pmap_fork(fn, items, jobs, deadline):
                         os._exit(0)
                 os.close(w)
                 running[r] = [pid, []]
-            dl = deadline()
-            wait = None if dl is None else max(0.0, dl - time.time())
+            wait, final = _wait(deadline, tick, every)
             ready, _, _ = select.select(list(running), [], [], wait)
             if not ready:
-                raise Timeout(len(running) + len(pending))
+                if final:
+                    raise Timeout(len(running) + len(pending))
+                tick()
+                continue
             for fd in ready:
                 chunk = os.read(fd, 1 << 20)
                 if chunk:
@@ -171,7 +184,7 @@ def _call(fn, item):
         return ("err", traceback.format_exc())
 
 
-def _pmap_spawn(fn, items, jobs, deadline, init, initargs):
+def _pmap_spawn(fn, items, jobs, deadline, init, initargs, tick=None, every=10.0):
     import functools
     import multiprocessing as mp
     items = list(items)
@@ -182,11 +195,15 @@ def _pmap_spawn(fn, items, jobs, deadline, init, initargs):
     try:
         it = pool.imap_unordered(functools.partial(_call, fn), items)
         for done in range(len(items)):
-            dl = deadline()
-            try:
-                status, val = it.next(None if dl is None else max(0.0, dl - time.time()))
-            except mp.TimeoutError:
-                raise Timeout(len(items) - done)
+            while True:
+                wait, final = _wait(deadline, tick, every)
+                try:
+                    status, val = it.next(wait)
+                    break
+                except mp.TimeoutError:
+                    if final:
+                        raise Timeout(len(items) - done)
+                    tick()
             if status == "err":
                 raise RuntimeError("worker failed:\n" + val)
             yield val

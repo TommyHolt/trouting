@@ -77,12 +77,14 @@ class Child:
             pass
 
 
-def start_router(board_json, result_json, tries, suggest, plane_cost=None, plane_layers=None):
+def start_router(board_json, result_json, tries, suggest, plane_cost=None, plane_layers=None, pairs=True):
     cmd = [sys.executable, "-u", "-m", "trouting.job", board_json, result_json, "--tries", str(tries),
            "--jobs", os.environ.get("TROUTING_JOBS") or str(os.cpu_count() or 4),
            "--parent-pid", str(os.getpid())]
     if not suggest:
         cmd.append("--no-suggest")
+    if not pairs:
+        cmd.append("--no-pairs")
     if plane_cost is not None:
         cmd += ["--plane-cost", str(plane_cost)]
     if plane_layers is not None:
@@ -158,7 +160,7 @@ class UI:
         self._result = result
         w.destroy()
 
-    def options(self, board_layers, selection=(), left=()):
+    def options(self, board_layers, selection=(), left=(), pairs=()):
         tk, ttk = self.tk, self.ttk
         w, f = self._window()
         ttk.Label(f, text="Routes every net of the board. Unlocked tracks and vias are replaced;\n"
@@ -168,6 +170,11 @@ class UI:
         if selection:
             from trouting.nets import selection_label
             ttk.Checkbutton(f, text=selection_label(selection, left), variable=only).pack(anchor="w", pady=(0, 4))
+        # differential pairs on the board: side by side, unless unticked
+        side = tk.BooleanVar(value=True)
+        if pairs:
+            from trouting.nets import pairs_label
+            ttk.Checkbutton(f, text=pairs_label(pairs), variable=side).pack(anchor="w", pady=(0, 4))
         keep, sugg = tk.BooleanVar(value=False), tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Keep the tracks already on the board (route only what is missing)",
                         variable=keep).pack(anchor="w")
@@ -204,7 +211,8 @@ class UI:
                 return
             self._close(w, {"keep": keep.get(), "suggest": sugg.get(), "tries": n,
                             "plane_cost": pc, "plane_layers": pl,
-                            "only": set(selection) if selection and only.get() else None})
+                            "only": set(selection) if selection and only.get() else None,
+                            "pairs": bool(side.get())})
         ttk.Button(btns, text="Cancel", command=lambda: self._close(w, None)).pack(side="right")
         ttk.Button(btns, text="Route", command=ok, default="active").pack(side="right", padx=8)
         w.bind("<Return>", lambda e: ok())
@@ -264,6 +272,8 @@ class UI:
         elif res["out"]["unrouted"]:
             ttk.Label(f, text="No single move or rotation of a nearby part made it route better.").pack(anchor="w", pady=(10, 0))
         ttk.Label(f, text="Run the DRC to check the result.").pack(anchor="w", pady=(10, 0))
+        if res.get("log"):
+            ttk.Label(f, text="The full log: " + res["log"]).pack(anchor="w", pady=(4, 0))
         btns = ttk.Frame(f)
         btns.pack(anchor="e", pady=(14, 0))
         ttk.Button(btns, text="Close", command=lambda: self._close(w, None)).pack(side="right")
@@ -302,9 +312,12 @@ def route_once(k, board, ui, opts):
     try:
         bj, rj = os.path.join(work, "board.json"), os.path.join(work, "result.json")
         tk_ipc.dump_board(k, board, bj, rip_up=not opts["keep"], only=opts.get("only"))
-        ch = start_router(bj, rj, opts["tries"], opts["suggest"], opts.get("plane_cost"), opts.get("plane_layers"))
+        ch = start_router(bj, rj, opts["tries"], opts["suggest"], opts.get("plane_cost"), opts.get("plane_layers"),
+                          opts.get("pairs", True))
         if ui:
             if not ui.progress(ch):
+                ch.new_lines()
+                trouting.save_log(tk_ipc._project_file(board), ch.lines + ["(cancelled)"])
                 return None, None                  # cancelled
         else:
             while ch.p.poll() is None:
@@ -313,12 +326,16 @@ def route_once(k, board, ui, opts):
                 time.sleep(0.3)
         ch.p.wait()
         ch.new_lines()
+        saved = trouting.save_log(tk_ipc._project_file(board), ch.lines + ([] if ch.p.returncode == 0 else ["(stopped)"]))
         if ch.p.returncode != 0 or not os.path.exists(rj):
             text = "The router stopped with an error:\n\n" + "\n".join(ch.lines[-15:])
+            if saved:
+                text += "\n\nThe full log: " + saved
             ui.error(text) if ui else log(text)
             return None, None
         with open(rj, encoding="utf-8") as fh:
             res = json.load(fh)
+        res["log"] = saved
         new = tk_ipc.apply_routes(board, res["out"], rip_up=not opts["keep"], message="Trouting",
                                   only=opts.get("only"))
         return res, new
@@ -332,7 +349,9 @@ def main():
     board = k.get_board()
     ui = make_ui()
     try:
-        opts = ui.options(copper_layer_names(board), *tk_ipc.selected_nets(board)) if ui else \
+        from trouting.nets import pair_names
+        opts = ui.options(copper_layer_names(board), *tk_ipc.selected_nets(board),
+                          pair_names(tk_ipc.board_nets(board))) if ui else \
             {"keep": False, "suggest": False, "tries": 12}
         if not opts:
             return

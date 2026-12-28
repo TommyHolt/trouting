@@ -93,6 +93,7 @@ def _lib():
     lib.g_begin.argtypes = [P, i]
     lib.g_mark.argtypes = [P, P, l, i]
     lib.g_neck_region.argtypes = [P, i]
+    lib.g_lane.argtypes = [P, C.c_float]
     lib.g_seed.restype = l
     lib.g_seed.argtypes = [P, P, l, i, f, f, i, i, i, f, i, i, i, i, i, f]
     lib.g_route.restype = l
@@ -105,7 +106,7 @@ def _lib():
 
 LIB = _lib()
 
-M_SRC, M_TGT, M_OWN, M_NOVIA, M_OWN2, M_NECK = 1, 2, 4, 8, 16, 32
+M_SRC, M_TGT, M_OWN, M_NOVIA, M_OWN2, M_NECK, M_LANE = 1, 2, 4, 8, 16, 32, 64
 
 
 class Path(np.ndarray):
@@ -235,16 +236,22 @@ class Grid:
         return None if isinstance(r, int) else r
 
     def _route(self, net, cc, kt, kv, thr, vthr, src, tgt, own, novia, bbox, tbox,
-              via_cost, pres, hmul=1.0, hard=False, kt2=None, thr2=None, own2=None, neck_cost=0.0, neck_switch=4.0, turn_cost=0.0, neck=None):
+              via_cost, pres, hmul=1.0, hard=False, kt2=None, thr2=None, own2=None, neck_cost=0.0, neck_switch=4.0, turn_cost=0.0, neck=None,
+              lane=None, lane_mult=1.0):
         """A path (a Path, source first) or None. With neck_cost > 0 the track may
         narrow to class kt2 (threshold thr2, own copper own2) where it has to; with
-        neck (nodes), only there."""
+        neck (nodes), only there. lane (nodes): steps on them cost lane_mult of a
+        plain step (a differential pair's line, which the net keeps to)."""
         LIB.g_begin(self.g, cc)
         narrow = neck_cost > 0
         marks = [(src, M_SRC), (tgt, M_TGT), (own, M_OWN), (novia, M_NOVIA)]
         if narrow:
             marks += [(own, M_OWN2), (own2, M_OWN2), (neck, M_NECK)]
         LIB.g_neck_region(self.g, int(narrow and neck is not None))
+        if lane is not None and len(lane) and lane_mult != 1.0:
+            marks.append((lane, M_LANE))
+            LIB.g_lane(self.g, lane_mult)
+            hmul *= lane_mult            # (the estimate stays under the cost: the path stays the cheapest)
         for arr, bit in marks:
             if arr is not None and len(arr):
                 a = i32(arr)

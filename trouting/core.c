@@ -58,6 +58,7 @@ typedef struct {
     hent_t *seeds; int64_t nseeds, cseeds;
     int keepseeds;      /* 1: g_route1 reuses the seeds it kept last time (a second run of the same search) */
     int neck_region;
+    float lane_mult;        /* a step onto an M_LANE node: this much of its length cost (1: no lanes) */
     uint32_t tgt_layers;
     void *gpu;              /* gpu.h, when there's a GPU guide */    /* bit l: a target on layer l (the estimate adds a via where there's none) */        /* narrow tracks only where marked M_NECK (else anywhere) */
     /* heap */
@@ -66,7 +67,7 @@ typedef struct {
     int64_t npop;           /* heap pops, all searches: the CPU's work (gpu.h compares its rate) */
 } grid_t;
 
-enum { M_SRC = 1, M_TGT = 2, M_OWN = 4, M_NOVIA = 8, M_OWN2 = 16, M_NECK = 32 };
+enum { M_SRC = 1, M_TGT = 2, M_OWN = 4, M_NOVIA = 8, M_OWN2 = 16, M_NECK = 32, M_LANE = 64 };
 
 #include "gpu.h"
 
@@ -164,6 +165,8 @@ static inline int track_ok(const grid_t *G, int64_t v, int net, float thr, int n
 
 /* Narrow tracks only on cells marked M_NECK (on), or wherever they fit (off). */
 void g_neck_region(grid_t *G, int on) { G->neck_region = on; }
+/* The net's lane (M_LANE nodes, a differential pair's line): steps on it cost mult of a plain step. */
+void g_lane(grid_t *G, float mult) { G->lane_mult = mult; }
 
 static int via_ok(const grid_t *G, int64_t xy, int net, float vthr)
 {
@@ -183,6 +186,7 @@ void g_begin(grid_t *G, int cc)
     if (cc < 0 || cc >= G->C) cc = 0;
     G->d1 = G->D1 + cc * G->N; G->d2 = G->D2 + cc * G->N; G->n1 = G->N1 + cc * G->N;
     G->tgt_layers = 0;
+    G->lane_mult = 1.0f;
     if (G->gpu) gpu_begin(G);
     G->gen++;
     if (G->gen == 0) { memset(G->mk, 0, G->N * sizeof *G->mk); G->gen = 1; }
@@ -191,7 +195,7 @@ void g_begin(grid_t *G, int cc)
 
 void g_mark(grid_t *G, const int32_t *nodes, int64_t n, int bit)
 {
-    if (G->gpu) gpu_mark(G, nodes, n, bit);
+    if (G->gpu && !(bit & M_LANE)) gpu_mark(G, nodes, n, bit);
     for (int64_t i = 0; i < n; i++) {
         int64_t v = nodes[i];
         if (G->mk[v].gen != G->gen) { G->mk[v].gen = G->gen; G->mk[v].mark = 0; }
@@ -256,7 +260,8 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
      * order in the queue, and the guide being consistent, see to that), so when mode 2
      * finds a path within U it is the very path mode 0 would find, at a fraction of the
      * work. Otherwise (U was too tight) mode 0 runs. The GPU only ever saves time. */
-    const int UF = G->gpu && gpu_field(G, net, kt, kt2, kv, S, hard, thr, thr2, vthr, neck_cost, pres, via_cost, minlc, x0, y0, x1, y1);
+    /* (lanes: the guide doesn't know them, so no guide) */
+    const int UF = G->gpu && G->lane_mult == 1.0f && gpu_field(G, net, kt, kt2, kv, S, hard, thr, thr2, vthr, neck_cost, pres, via_cost, minlc, x0, y0, x1, y1);
     int mode = UF ? 1 : 0;
     float U = INFINITY;
 #define GHP(v, x, y) (GH(G, v, x, y) * (1.0f - 1e-4f) - 1e-3f)    /* a little under the guide: rounding can't prune too much */
@@ -303,7 +308,11 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
                 int64_t v = l * WH + (int64_t)ny * W + nx;
                 if (!track_ok(G, v, net, thrs[s], s)) continue;
                 if (hard && occt[v]) continue;
-                float c = (d < 4 ? 1.0f : SQ2) * mult[s] * G->layer_cost[l] * (1.0f + G->hist[v]) * (1.0f + pres * occt[v]);
+                const float base = (d < 4 ? 1.0f : SQ2) * mult[s] * G->layer_cost[l];
+                float c = base * (1.0f + G->hist[v]) * (1.0f + pres * occt[v]);
+                /* a lane takes off part of the length, not of what the crowding costs:
+                 * a pair still gives way where others need the room */
+                if (mk(G, v) & M_LANE) c -= base * (1.0f - G->lane_mult);
                 if ((pdx || pdy) && (DX[d] != pdx || DY[d] != pdy)) c += turn_cost;
                 float gv = gu + c;
                 int64_t sv = s * N + v;

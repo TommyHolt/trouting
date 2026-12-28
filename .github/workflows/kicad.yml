@@ -175,6 +175,9 @@ jobs:
           python3 test/t_nets.py
           TROUTING_PLUGIN_DIR="$RUNNER_TEMP/pcm/plugins" "$KPY" test/t_nets.py "$RUNNER_TEMP/stuck-out.kicad_pcb"
 
+      - name: Differential pairs side by side, and the progress line - the package's own core
+        run: TROUTING_PLUGIN_DIR="$RUNNER_TEMP/pcm/plugins" "$KPY" test/t_pairs.py
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
