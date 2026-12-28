@@ -167,6 +167,7 @@ class Router:
         self.tight = self.find_tight()
         # differential pairs' nets too: their lines are the gap apart, nothing to spare
         lane_nets = {b.ni[x["net"]] for x in b.d.get("lanes", []) if x["net"] in b.ni}
+        lane_nets |= {b.ni[m] for m in b.d.get("pair_nets", []) if m in b.ni}
         self.exact = set(self.tight) | lane_nets
         tcls = set()
         for n, r in enumerate(rules):

@@ -357,9 +357,10 @@ def lay_pairs(board_json, log):
     log("differential pairs (%.1fs):" % (time.time() - t))
     for note in notes:
         log("  " + note)
-    if not lanes:
-        return board_json, []
+    # (a pair with no room for its lines still gets the pair's width and exact distances:
+    # a board routed as a pair has its two nets just the gap apart)
     d["lanes"] = lanes
+    d["pair_nets"] = sorted(widths)
     for m, w in widths.items():
         d["nets"][m]["width"] = w
     out = os.path.splitext(board_json)[0] + "-pairs.json"
