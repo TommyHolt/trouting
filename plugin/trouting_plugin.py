@@ -154,11 +154,11 @@ class Child:
 
 # ---- the routing itself (no dialogs: the test drives this directly) ----
 def route_board(board, py, keep_tracks=False, suggest=True, tries=12, poll=lambda lines: True,
-                plane_cost=None, plane_layers=None, only=None, pairs=True):
+                plane_cost=None, plane_layers=None, only=None, pairs=True, pad_vias=False):
     """Route `board` in place. plane_cost, plane_layers: as trouting's --plane-cost and
     --plane-layers (None: as without them). only: route only these nets (names), the
     others stay as they are (None: all). pairs: differential pairs side by side (False:
-    as trouting's --no-pairs). Returns (result dict, new items), or (None,
+    as trouting's --no-pairs). pad_vias: as trouting's --pad-vias. Returns (result dict, new items), or (None,
     log lines) if cancelled or failed."""
     work = tempfile.mkdtemp(prefix="trouting-")
     try:
@@ -171,6 +171,8 @@ def route_board(board, py, keep_tracks=False, suggest=True, tries=12, poll=lambd
             cmd.append("--no-suggest")
         if not pairs:
             cmd.append("--no-pairs")
+        if pad_vias:
+            cmd.append("--pad-vias")
         if plane_cost is not None:
             cmd += ["--plane-cost", str(plane_cost)]
         if plane_layers is not None:
@@ -252,10 +254,11 @@ class TroutingPlugin(pcbnew.ActionPlugin):
         planes = opts.planes
         only = sel if opts.only and opts.only.GetValue() else None
         pairs = not opts.pairs or opts.pairs.GetValue()
+        pad_vias = opts.pad_vias.GetValue()
         opts.Destroy()
 
         while True:
-            res, new = self.run_router(parent, board, py, keep, sugg, tries, planes, only, pairs)
+            res, new = self.run_router(parent, board, py, keep, sugg, tries, planes, only, pairs, pad_vias)
             if res is None:
                 return
             pcbnew.Refresh()
@@ -274,7 +277,8 @@ class TroutingPlugin(pcbnew.ActionPlugin):
             move_part(board, pick)
             pcbnew.Refresh()
 
-    def run_router(self, parent, board, py, keep, sugg, tries, planes=(None, None), only=None, pairs=True):
+    def run_router(self, parent, board, py, keep, sugg, tries, planes=(None, None), only=None, pairs=True,
+                   pad_vias=False):
         import wx
         prog = wx.ProgressDialog("Trouting", "Reading the board...", maximum=100, parent=parent,
                                  style=wx.PD_APP_MODAL | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME)
@@ -288,7 +292,8 @@ class TroutingPlugin(pcbnew.ActionPlugin):
             return go
         try:
             res, new = route_board(board, py, keep_tracks=keep, suggest=sugg, tries=tries, poll=poll,
-                                   plane_cost=planes[0], plane_layers=planes[1], only=only, pairs=pairs)
+                                   plane_cost=planes[0], plane_layers=planes[1], only=only, pairs=pairs,
+                                   pad_vias=pad_vias)
         finally:
             prog.Destroy()
         if res is None:
@@ -358,8 +363,11 @@ def _dialogs():
             self.keep = wx.CheckBox(self, label="Keep the tracks already on the board (route only what is missing)")
             self.suggest = wx.CheckBox(self, label="If it doesn't route fully, look for parts to move or rotate")
             self.suggest.SetValue(True)
+            from trouting.padvias import LABEL
+            self.pad_vias = wx.CheckBox(self, label=LABEL)
             s.Add(self.keep, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
             s.Add(self.suggest, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+            s.Add(self.pad_vias, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
             row = wx.BoxSizer(wx.HORIZONTAL)
             row.Add(wx.StaticText(self, label="Router setups to try (more: better result, longer):"),
                     0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)

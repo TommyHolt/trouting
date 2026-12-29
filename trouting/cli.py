@@ -6,6 +6,7 @@ examples:
   trouting board.kicad_pcb --keep-tracks        keep the existing tracks, route the rest
   trouting board.kicad_pcb --nets "USB_D*,/CLK" route only these nets, leave the rest as it is
   trouting board.kicad_pcb --png routed.png     also draw the result
+  trouting board.kicad_pcb --pad-vias           also put vias in large pads over their net's plane
   trouting board.kicad_pcb --plane-cost 1000    keep signal tracks off the plane layers where it can
   trouting board.kicad_pcb --plane-cost 1000 --plane-layers In1.Cu,In2.Cu
                                                 the same, with the plane layers named
@@ -402,12 +403,12 @@ def status_line(slots, done, total, secs):
 
 
 def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default", plane_cost=None, pairs=True,
-                    progress=30.0):
+                    progress=30.0, tune=True):
     """Route the board with tries setups, jobs at a time; the best result. minutes:
     the time they get all together (each stops when it's up and keeps its best
     try; "default": DEFAULT_MINUTES, None or 0: no limit). plane_cost: the cost of
     a track on a plane layer, for every setup (None: each setup's own). pairs: lay
-    the differential pairs side by side first. progress: while no setup finishes,
+    the differential pairs side by side first; tune: then even out their lengths. progress: while no setup finishes,
     say how they are getting on every this many seconds (None: never)."""
     t = time.time()
     laid = []
@@ -489,6 +490,17 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
         log("  (stopped %d setups: a full route is in, and they had three times its search steps)" % stopped)
     results.sort(key=lambda r: (r["unrouted"], r["vias"], r["length"]))
     best = results[0]
+    from .padvias import added_vias
+    extra = added_vias(_BOARD.d)        # --pad-vias: copper already there to the router, new to the board
+    if extra:
+        best["out"]["vias"] = extra + best["out"]["vias"]
+    if laid and tune:
+        from .tune import match
+        lines = match(best["out"], laid, _BOARD)
+        if lines:
+            log("differential pairs, lengths evened out:")
+            for line in lines:
+                log("  " + line)
     if laid:
         from .pairs import report
         log("differential pairs as routed:")
@@ -530,6 +542,10 @@ def main(argv=None):
                     help="the plane layers, by name, for --plane-cost and the setups' plane costs "
                          "(default: for each net poured over a quarter of the board, the lowest "
                          "layer where its pour is near its biggest). Empty: no plane layers")
+    ap.add_argument("--pad-vias", action="store_true",
+                    help="put a grid of vias in each large SMD pad (2 mm^2 or more) whose net is poured on another "
+                         "layer, such as a QFN's exposed ground pad over a ground plane, where they keep clearance. "
+                         "Solder can run down an open via in a pad: have them filled or tented if that matters")
     ap.add_argument("--suggest-minutes", type=float, default=15.0, metavar="M",
                     help="the most time the search for parts to move may take (each move is checked by routing "
                          "the board again; skipped when that can't fit; default %(default)g)")
@@ -573,6 +589,9 @@ def main(argv=None):
                 set_plane_layers(j, a.plane_layers, log)
             except ValueError as e:
                 sys.exit("trouting: --plane-layers: %s" % e)
+        if a.pad_vias:
+            from .padvias import add_pad_vias
+            add_pad_vias(j, log)
         before, before_unc = drc(cli, w_src, work, "before")
 
         best = route_portfolio(j, a.tries, a.jobs, log, work if a.png else None,

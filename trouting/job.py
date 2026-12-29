@@ -2,7 +2,7 @@
 JSON: what the KiCad plugin runs, in a process of its own.
 
     python3 -m trouting.job board.json result.json [--tries N] [--jobs N] [--no-suggest]
-                                                   [--plane-cost C] [--plane-layers L1,L2]
+                                                   [--plane-cost C] [--plane-layers L1,L2] [--pad-vias]
 
 Progress goes to stdout, a line at a time. result.json holds the routes
 ({"tracks", "vias", "unrouted"}) and, when not everything routed, the checked
@@ -53,6 +53,7 @@ def main(argv=None):
     ap.add_argument("--no-pairs", action="store_true", help="as trouting's --no-pairs")
     ap.add_argument("--plane-cost", type=float, metavar="C", help="as trouting's --plane-cost")
     ap.add_argument("--plane-layers", metavar="L1,L2", help="as trouting's --plane-layers")
+    ap.add_argument("--pad-vias", action="store_true", help="as trouting's --pad-vias")
     ap.add_argument("--parent-pid", type=int, metavar="PID",
                     help="stop when this process (KiCad) is gone")
     a = ap.parse_args(argv)
@@ -63,6 +64,9 @@ def main(argv=None):
     log = lambda m: print(m, flush=True)
 
     t0 = time.time()
+    if a.pad_vias:
+        from .padvias import add_pad_vias
+        add_pad_vias(a.board_json, log)
     if a.plane_layers is not None:
         try:
             cli.set_plane_layers(a.board_json, a.plane_layers, log)

@@ -77,7 +77,8 @@ class Child:
             pass
 
 
-def start_router(board_json, result_json, tries, suggest, plane_cost=None, plane_layers=None, pairs=True):
+def start_router(board_json, result_json, tries, suggest, plane_cost=None, plane_layers=None, pairs=True,
+                 pad_vias=False):
     cmd = [sys.executable, "-u", "-m", "trouting.job", board_json, result_json, "--tries", str(tries),
            "--jobs", os.environ.get("TROUTING_JOBS") or str(os.cpu_count() or 4),
            "--parent-pid", str(os.getpid())]
@@ -85,6 +86,8 @@ def start_router(board_json, result_json, tries, suggest, plane_cost=None, plane
         cmd.append("--no-suggest")
     if not pairs:
         cmd.append("--no-pairs")
+    if pad_vias:
+        cmd.append("--pad-vias")
     if plane_cost is not None:
         cmd += ["--plane-cost", str(plane_cost)]
     if plane_layers is not None:
@@ -179,7 +182,10 @@ class UI:
         ttk.Checkbutton(f, text="Keep the tracks already on the board (route only what is missing)",
                         variable=keep).pack(anchor="w")
         ttk.Checkbutton(f, text="If it doesn't route fully, look for parts to move or rotate",
-                        variable=sugg).pack(anchor="w", pady=(4, 8))
+                        variable=sugg).pack(anchor="w", pady=(4, 4))
+        from trouting.padvias import LABEL
+        pv = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text=LABEL, variable=pv).pack(anchor="w", pady=(0, 8))
         row = ttk.Frame(f)
         row.pack(anchor="w")
         ttk.Label(row, text="Router setups to try (more: better result, longer):").pack(side="left")
@@ -212,7 +218,7 @@ class UI:
             self._close(w, {"keep": keep.get(), "suggest": sugg.get(), "tries": n,
                             "plane_cost": pc, "plane_layers": pl,
                             "only": set(selection) if selection and only.get() else None,
-                            "pairs": bool(side.get())})
+                            "pairs": bool(side.get()), "pad_vias": bool(pv.get())})
         ttk.Button(btns, text="Cancel", command=lambda: self._close(w, None)).pack(side="right")
         ttk.Button(btns, text="Route", command=ok, default="active").pack(side="right", padx=8)
         w.bind("<Return>", lambda e: ok())
@@ -313,7 +319,7 @@ def route_once(k, board, ui, opts):
         bj, rj = os.path.join(work, "board.json"), os.path.join(work, "result.json")
         tk_ipc.dump_board(k, board, bj, rip_up=not opts["keep"], only=opts.get("only"))
         ch = start_router(bj, rj, opts["tries"], opts["suggest"], opts.get("plane_cost"), opts.get("plane_layers"),
-                          opts.get("pairs", True))
+                          opts.get("pairs", True), opts.get("pad_vias", False))
         if ui:
             if not ui.progress(ch):
                 ch.new_lines()

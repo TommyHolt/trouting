@@ -50,7 +50,8 @@ as placed, the result window lists the suggested moves, and "Make this move
 and route again" does just that. Its options window also takes a plane layer cost
 and the plane layers, as `--plane-cost` and `--plane-layers` do (see below). Select
 parts, pads or tracks before you start it, and it offers to route only their nets:
-the rest of the board stays as it is. A selected part brings its signals; its
+the rest of the board stays as it is. A tick box puts vias in large centre pads
+(see below). A selected part brings its signals; its
 supply and ground nets (GND, +3V3 and the like) come along only when you select
 one of their tracks, pads or zones as well.
 
@@ -141,6 +142,7 @@ Then:
 ./trouting.py board.kicad_pcb --nets "USB_D*,/CLK" # route only these nets, leave the rest as it is
 ./trouting.py board.kicad_pcb --no-pairs           # differential pairs as two nets like any other
 ./trouting.py board.kicad_pcb --png routed.png     # also draw the result: front red, back blue, vias white
+./trouting.py board.kicad_pcb --pad-vias           # also put vias in large centre pads over their net's plane
 ./trouting.py board.kicad_pcb --plane-cost 1000    # keep signal tracks off the plane layers where it can
 ./trouting.py board.kicad_pcb --plane-cost 1000 --plane-layers In1.Cu,In2.Cu   # ... naming the plane layers
 ```
@@ -168,9 +170,23 @@ and how far the two run side by side. Supply pairs (`B+`/`B-`), poured nets and 
 with tracks already stay as they are. In the plugin, a tick box (there when the
 board has pairs) turns it off; on the command line, `--no-pairs`.
 
-The pair is coupled, not length-matched: on the boards it was tried on, the two nets
-came out within 0 to 5 mm of each other's length, but nothing evens them out. The
-log gives the difference; check it against what the interface allows.
+Then the two are evened out: the shorter net gets bumps (a meander, on the side away
+from its partner) on its longest straight tracks, until the two lengths are within the
+pair's `skew` rule in the `.kicad_dru` (such as `(constraint skew (max 0.15mm))`), or
+within 0.1 mm without one. Each bump keeps its clearance from the other nets' copper;
+where none fits, the pair stays as routed. The log gives both lengths, before and after.
+
+### Vias in large centre pads
+
+With `--pad-vias` (in the plugin, a tick box), a large SMD pad in the middle of its
+part (2 mm² or more, inside the ring of the part's other pins: a QFN's exposed pad, a
+module's centre ground pads) gets a grid of its net's vias, 1 mm apart, when the
+net is poured on another layer under it. They carry the current and the heat down to
+that pour. Each keeps its clearance from other nets' copper on every layer, and the
+router takes the pad as joined to the pour through them, so it adds no via of its
+own beside the pad. The log lists the pads and how many vias each got. It is off by
+default: solder can run down an open via in a pad while the board is soldered, so
+have them filled or tented (via-in-pad) if that matters for your assembly.
 
 On Windows, run it as `python trouting.py …`. On macOS, `python3 trouting.py …`
 keeps the Mac awake while it routes (it uses `caffeinate`).
