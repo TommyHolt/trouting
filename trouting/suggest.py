@@ -319,6 +319,21 @@ def _try(move):
             "secs": round(time.time() - t, 1)}
 
 
+SUGGEST_MINUTES = 15.0
+
+
+def suggest_budget(route_secs, jobs, minutes=SUGGEST_MINUTES, moves=8):
+    """The seconds the search for moves gets, or None: not worth starting. Each move
+    is checked by routing the board again, about as long as the best setup took, and
+    `jobs` of the (up to) 8 moves at a time: on a big board that's hours, more than a
+    designer waits for an answer. So: twice what the checks should take, at least a
+    minute, at most `minutes`; None when even one round of checks needs more."""
+    rounds = math.ceil(moves / max(1, jobs))
+    if route_secs * rounds > minutes * 60:
+        return None
+    return max(60.0, min(minutes * 60, 2.0 * route_secs * rounds))
+
+
 def suggest(d, plane_nets, unrouted, hot, setup, jobs, log, res=0.05, budget=None):
     """Checked placement suggestions, best first: [{"text", "unrouted", "vias", "move"}]."""
     t0 = time.time()

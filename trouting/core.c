@@ -32,8 +32,16 @@
 #include <stdio.h>
 #include <time.h>
 
-typedef struct { float g; int32_t parent; uint32_t seen; } snode_t;   /* seen: generation when g/parent were set */
-typedef struct { uint32_t gen; uint32_t mark; } mnode_t;
+/* sc: the search generation that set g (24 bits) and how the search got here (8 bits:
+ * 0-7 a step in direction d, P_SWITCH a change of width, P_VIA + l a via from layer l,
+ * P_NONE a source). 8 bytes a state, not 12: memory per cell is what limits how many
+ * setups run at once on a big board. */
+typedef struct { float g; uint32_t sc; } snode_t;
+enum { P_SWITCH = 8, P_VIA = 16, P_NONE = 255 };
+#define GEN_MAX (1u << 24)
+/* gm: the net-marking generation (24 bits) and the mark (8 bits) */
+typedef struct { uint32_t gm; } mnode_t;
+static const int PDX[8] = {1, -1, 0, 0, 1, 1, -1, -1}, PDY[8] = {0, 0, 1, -1, 1, -1, 1, -1};
 typedef struct { float f, g; int32_t n; } hent_t;
 
 typedef struct {
@@ -52,9 +60,9 @@ typedef struct {
     snode_t *sn;
     mnode_t *mk;            /* mark: 1 source, 2 target, 4 own copper (always allowed), 8 no via,
                                16 own copper for a narrow track, 32 a narrow track may go here */
-    uint32_t *stamp_gen;
+    uint16_t *stamp_gen;
     uint32_t gen, sgen;
-    uint32_t qgen;          /* search generation: sn[].seen (a call may search more than once) */
+    uint32_t qgen;          /* search generation: in sn[].sc (a call may search more than once) */
     hent_t *seeds; int64_t nseeds, cseeds;
     int keepseeds;      /* 1: g_route1 reuses the seeds it kept last time (a second run of the same search) */
     int neck_region;
@@ -104,7 +112,7 @@ float *g_hist(grid_t *G) { return G->hist; }
 static void qnext(grid_t *G)
 {
     G->qgen++;
-    if (G->qgen == 0) { for (int64_t i = 0; i < 2 * G->N; i++) G->sn[i].seen = 0; G->qgen = 1; }
+    if (G->qgen >= GEN_MAX) { for (int64_t i = 0; i < 2 * G->N; i++) G->sn[i].sc = 0; G->qgen = 1; }
 }
 
 /* ---- heap ----
@@ -148,7 +156,24 @@ static int32_t hpop(grid_t *G, float *f)
     return top;
 }
 
-static inline uint32_t mk(const grid_t *G, int64_t v) { return G->mk[v].gen == G->gen ? G->mk[v].mark : 0; }
+static inline uint32_t mk(const grid_t *G, int64_t v) { return (G->mk[v].gm >> 8) == G->gen ? (G->mk[v].gm & 255) : 0; }
+
+/* the search node sv came from (-1: a source) */
+static inline int64_t parent_of(const grid_t *G, int64_t sv)
+{
+    int code = G->sn[sv].sc & 255;
+    if (code == P_NONE) return -1;
+    const int64_t N = G->N, WH = (int64_t)G->W * G->H;
+    int s = sv >= N;
+    int64_t n0 = sv - s * N;
+    if (code < 8) {
+        int64_t xy = n0 % WH;
+        int x = xy % G->W, y = xy / G->W;
+        return s * N + (n0 / WH) * WH + (int64_t)(y - PDY[code]) * G->W + (x - PDX[code]);
+    }
+    if (code == P_SWITCH) return (1 - s) * N + n0;
+    return s * N + (int64_t)(code - P_VIA) * WH + n0 % WH;
+}
 
 static inline int static_ok(const grid_t *G, int64_t v, int net, float thr)
 {
@@ -189,7 +214,7 @@ void g_begin(grid_t *G, int cc)
     G->lane_mult = 1.0f;
     if (G->gpu) gpu_begin(G);
     G->gen++;
-    if (G->gen == 0) { memset(G->mk, 0, G->N * sizeof *G->mk); G->gen = 1; }
+    if (G->gen >= GEN_MAX) { memset(G->mk, 0, G->N * sizeof *G->mk); G->gen = 1; }
     qnext(G);
 }
 
@@ -198,8 +223,8 @@ void g_mark(grid_t *G, const int32_t *nodes, int64_t n, int bit)
     if (G->gpu && !(bit & M_LANE)) gpu_mark(G, nodes, n, bit);
     for (int64_t i = 0; i < n; i++) {
         int64_t v = nodes[i];
-        if (G->mk[v].gen != G->gen) { G->mk[v].gen = G->gen; G->mk[v].mark = 0; }
-        G->mk[v].mark |= bit;
+        if ((G->mk[v].gm >> 8) != G->gen) G->mk[v].gm = G->gen << 8;
+        G->mk[v].gm |= (uint32_t)bit;
         if (bit & M_TGT) G->tgt_layers |= 1u << (v / ((int64_t)G->W * G->H));
     }
 }
@@ -281,14 +306,14 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
             int64_t v = sv % N;
             int xy = v % WH, x = xy % W, y = xy / W;
             if (PRUNE(v, x, y, g0)) continue;
-            G->sn[sv].seen = gen; G->sn[sv].g = g0; G->sn[sv].parent = -1;
+            G->sn[sv].sc = gen << 8 | P_NONE; G->sn[sv].g = g0;
             hpush(G, g0 + ORD(v, x, y, v / WH), g0, sv);
         }
         found = -1;
         float f;
         while (G->hlen) {
             int64_t u = hpop(G, &f);
-            if (G->sn[u].seen != gen) continue;
+            if (G->sn[u].sc >> 8 != gen) continue;
             float gu = G->sn[u].g;
             int s = u >= N;
             int64_t n0 = u - s * N;                             /* the grid node */
@@ -298,10 +323,7 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
             const uint16_t *occt = occs[s];
             /* the direction we came in (none after a via, a width change, or at a source) */
             int pdx = 0, pdy = 0;
-            if (G->sn[u].parent >= 0) {
-                int64_t pn = G->sn[u].parent % N;
-                if (pn / WH == l) { int pxy = pn % WH; pdx = x - pxy % W; pdy = y - pxy / W; }
-            }
+            { int pc = G->sn[u].sc & 255; if (pc < 8) { pdx = DX[pc]; pdy = DY[pc]; } }
             for (int d = 0; d < 8; d++) {
                 int nx = x + DX[d], ny = y + DY[d];
                 if (nx < x0 || nx > x1 || ny < y0 || ny > y1) continue;
@@ -316,9 +338,9 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
                 if ((pdx || pdy) && (DX[d] != pdx || DY[d] != pdy)) c += turn_cost;
                 float gv = gu + c;
                 int64_t sv = s * N + v;
-                if (G->sn[sv].seen != gen || gv < G->sn[sv].g) {
+                if (G->sn[sv].sc >> 8 != gen || gv < G->sn[sv].g) {
                     if (PRUNE(v, nx, ny, gv)) continue;
-                    G->sn[sv].seen = gen; G->sn[sv].g = gv; G->sn[sv].parent = u;
+                    G->sn[sv].sc = gen << 8 | (uint32_t)d; G->sn[sv].g = gv;
                     hpush(G, gv + ORD(v, nx, ny, l), gv, sv);
                 }
             }
@@ -327,8 +349,8 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
                 if (track_ok(G, n0, net, thrs[s2], s2) && !(hard && occs[s2][n0])) {
                     float gv = gu + neck_switch * (1.0f + pres * occs[s2][n0]);
                     int64_t sv = s2 * N + n0;
-                    if ((G->sn[sv].seen != gen || gv < G->sn[sv].g) && !PRUNE(n0, x, y, gv)) {
-                        G->sn[sv].seen = gen; G->sn[sv].g = gv; G->sn[sv].parent = u;
+                    if ((G->sn[sv].sc >> 8 != gen || gv < G->sn[sv].g) && !PRUNE(n0, x, y, gv)) {
+                        G->sn[sv].sc = gen << 8 | P_SWITCH; G->sn[sv].g = gv;
                         hpush(G, gv + ORD(n0, x, y, l), gv, sv);
                     }
                 }
@@ -349,8 +371,8 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
                     if (!track_ok(G, v, net, thrs[s], s)) continue;
                     float gv = gu + c;
                     int64_t sv = s * N + v;
-                    if ((G->sn[sv].seen != gen || gv < G->sn[sv].g) && !PRUNE(v, x, y, gv)) {
-                        G->sn[sv].seen = gen; G->sn[sv].g = gv; G->sn[sv].parent = u;
+                    if ((G->sn[sv].sc >> 8 != gen || gv < G->sn[sv].g) && !PRUNE(v, x, y, gv)) {
+                        G->sn[sv].sc = gen << 8 | (uint32_t)(P_VIA + l); G->sn[sv].g = gv;
                         hpush(G, gv + ORD(v, x, y, l2), gv, sv);
                     }
                 }
@@ -385,7 +407,7 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
         if (mode == 2 && getenv("TR_GPU_CHECK")) {
             /* debug: run the plain search too and compare */
             n2 = 0;
-            for (int64_t v = found; v >= 0; v = G->sn[v].parent) {
+            for (int64_t v = found; v >= 0; v = parent_of(G, v)) {
                 if (n2 == cap2) { cap2 = cap2 ? 2 * cap2 : 4096; p2 = realloc(p2, cap2 * sizeof *p2); }
                 p2[n2++] = v;
             }
@@ -395,7 +417,7 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
         cmp:;
             static int nbad, nok;
             int64_t n0c = 0, same = 1;
-            for (int64_t v = found; v >= 0; v = G->sn[v].parent, n0c++)
+            for (int64_t v = found; v >= 0; v = parent_of(G, v), n0c++)
                 if (n0c >= n2 || p2[n0c] != v) same = 0;
             if (n0c != n2) same = 0;
             if (same) nok++;
@@ -405,7 +427,7 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
                 /* along the plain path: is the guide ever above what's left of it? */
                 if (found >= 0) {
                     float gT = G->sn[found].g; int shown = 0;
-                    for (int64_t v = found; v >= 0 && shown < 5; v = G->sn[v].parent) {
+                    for (int64_t v = found; v >= 0 && shown < 5; v = parent_of(G, v)) {
                         int64_t q = v % N; int xy = q % WH, x = xy % W, y = xy / W;
                         float left = gT - G->sn[v].g, h = GH(G, q, x, y);
                         if (h * (1.0f - 1e-4f) - 1e-3f > left) {
@@ -428,10 +450,10 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
                 fprintf(stderr, "CHECK net %d: guide said no path, plain search found one (g %.4f, target layer %ld x %d y %d; box %d..%d x %d..%d; %d no-path calls so far)\n",
                         net, G->sn[found].g, (long)(q / WH), xy % W, xy / W, x0, x1, y0, y1, nnp);
                 int64_t v = found; int k = 0;
-                for (; v >= 0 && k < 400; v = G->sn[v].parent, k++) {}
+                for (; v >= 0 && k < 400; v = parent_of(G, v), k++) {}
                 /* where along the path does the guide turn infinite? */
                 int shown = 0;
-                for (v = found; v >= 0 && shown < 3; v = G->sn[v].parent) {
+                for (v = found; v >= 0 && shown < 3; v = parent_of(G, v)) {
                     int64_t q2 = v % N; int xy2 = q2 % WH;
                     float h = GH(G, q2, xy2 % W, xy2 / W);
                     if (h == INFINITY) {
@@ -446,7 +468,7 @@ static int64_t g_route1(grid_t *G, int net, int kt, int kv, float thr, float vth
     }
     if (found < 0) return -1;
     int64_t n = 0;
-    for (int64_t v = found; v >= 0; v = G->sn[v].parent) {
+    for (int64_t v = found; v >= 0; v = parent_of(G, v)) {
         if (n >= maxout) return -2;
         out[n++] = v;
     }
@@ -549,7 +571,7 @@ int64_t g_seed(grid_t *G, const int32_t *src, int64_t n, int net, float thr, flo
             int mn = ddx < ddy ? ddx : ddy, mx = ddx < ddy ? ddy : ddx;
             int64_t sv = s * G->N + v;
             float g0 = G->hist[v] + pres * o;
-            G->sn[sv].seen = G->qgen; G->sn[sv].g = g0; G->sn[sv].parent = -1;
+            G->sn[sv].sc = G->qgen << 8 | P_NONE; G->sn[sv].g = g0;
             hpush(G, g0 + hmul * minlc * (mx - mn + 1.41421356f * mn), g0, sv);
             k++;
         }
@@ -570,7 +592,7 @@ void g_stamp(grid_t *G, const int32_t *nodes, int64_t n, const uint8_t *thin, co
     for (int k = 0; k < G->K; k++) {
         uint16_t *occ = G->occ + (int64_t)k * G->N;
         G->sgen++;
-        if (G->sgen == 0) { memset(G->stamp_gen, 0, G->N * sizeof *G->stamp_gen); G->sgen = 1; }
+        if (G->sgen > 65535) { memset(G->stamp_gen, 0, G->N * sizeof *G->stamp_gen); G->sgen = 1; }
         for (int pass = 0; pass < 2; pass++) {
             int64_t cnt = pass ? nv : n;
             for (int64_t i = 0; i < cnt; i++) {

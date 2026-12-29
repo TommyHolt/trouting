@@ -118,6 +118,21 @@ class Options:
     log = print
 
 
+class _Joined:
+    """Nodes joined to a plane: those of the island (a mask of layer pl's cells), and
+    more added with update(). Supports `in` and update(), as the set it stands for."""
+
+    def __init__(self, island, pl, WH):
+        self.island, self.pl, self.WH, self.more = island, pl, WH, set()
+
+    def __contains__(self, v):
+        v = int(v)
+        return v in self.more or (v // self.WH == self.pl and bool(self.island[v % self.WH]))
+
+    def update(self, vs):
+        self.more.update(vs)
+
+
 class Router:
     def __init__(self, board, opt=None):
         self.b = b = board
@@ -1080,11 +1095,12 @@ class Router:
 
     def joined_to_plane(self, n, paths, island):
         """Nodes known joined to the plane: the island, and the stubs that land on it
-        (or on a stub that does)."""
+        (or on a stub that does). (A set-like _Joined: the island stays a mask, as a
+        set of its cells would take hundreds of MB on a big board.)"""
         b = self.b
         pl = self.plane_mask[n][0]
         terms = b.terminals[n]
-        good = set((np.nonzero(island.ravel())[0] + pl * b.WH).tolist())
+        good = _Joined(island.ravel(), pl, b.WH)
         for t in terms:
             if self.in_island(t, pl, island):
                 good.update(int(v) for v in t["cells"])

@@ -35,8 +35,51 @@ def shape_of(item):
     return poly_of(item["polys"], item.get("holes"))
 
 
+def split_net_ties(d):
+    """d, with each net tie's bridge out of its own nets' way: a net tie (KiCad's
+    net_tie_pad_groups) joins two nets with a piece of copper of no net drawn in the
+    footprint between its pads, which KiCad lets those nets touch. As copper of no net
+    it would shut both pads in, so nothing could reach them. What lies within the
+    board's smallest clearance of the tie's pads goes (no other net comes that close
+    to the pads anyway); what's left (the middle of a long bridge) stays copper of no
+    net, so other nets still keep off it. A shape of a footprint that touches pads of
+    two nets or more counts as a bridge. (d itself is left as it is: a shallow copy if
+    anything changes.)"""
+    pads = {}
+    for p in d["pads"]:
+        if p.get("net"):
+            pads.setdefault(p["ref"], []).append(p)
+    # (the smallest clearance set anywhere: a board minimum of 0 means none set)
+    clr = [x for x in [r.get("clearance") for r in d["nets"].values()] + [d["rules"].get("min_clearance")] if x]
+    clr = min(clr) if clr else 0.0
+    out, changed = [], False
+    for c in d["copper_shapes"]:
+        if c.get("net") or c.get("ref") not in pads:
+            out.append(c)
+            continue
+        g = shape_of(c)
+        near = [poly_of(p["shapes"][c["layer"]]) for p in pads[c["ref"]] if c["layer"] in p["shapes"]
+                and poly_of(p["shapes"][c["layer"]]).distance(g) < 1e-6]
+        nets = {p["net"] for p in pads[c["ref"]] if c["layer"] in p["shapes"]
+                and poly_of(p["shapes"][c["layer"]]).distance(g) < 1e-6}
+        if len(nets) < 2:
+            out.append(c)
+            continue
+        changed = True
+        rest = g.difference(unary_union([q.buffer(max(clr, 1e-3)) for q in near]))
+        for part in getattr(rest, "geoms", [rest]):
+            if isinstance(part, Polygon) and not part.is_empty and part.area > 1e-9:
+                out.append(dict(c, polys=[list(part.exterior.coords)], holes=[[list(h.coords) for h in part.interiors]]))
+    if not changed:
+        return d
+    d = dict(d)
+    d["copper_shapes"] = out
+    return d
+
+
 class Board:
     def __init__(self, d, res=0.05):
+        d = split_net_ties(d)
         self.d = d
         self.res = res
         self.layers = d["layers"]

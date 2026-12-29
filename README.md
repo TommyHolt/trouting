@@ -234,7 +234,9 @@ to make it route, move or rotate a part (each checked by routing the board with 
   move U1 1.0 mm down (to 120.00, 114.00)            2 left unrouted
 ```
 
-This takes about as long again as the routing. `--no-suggest` skips it.
+This takes about as long again as the routing, at most 15 minutes: on a big board, where
+checking the moves would take longer, it's skipped and the log says so. `--suggest-minutes M`
+gives it more time, `--no-suggest` skips it.
 
 ## Results
 

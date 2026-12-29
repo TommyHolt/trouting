@@ -74,11 +74,18 @@ def main(argv=None):
     res = {"out": best["out"], "setup": best["setup"], "hot": best["hot"], "suggestions": []}
     log("best: %d unrouted, %d vias (%.0fs)" % (best["unrouted"], best["vias"], time.time() - t0))
     if best["out"]["unrouted"] and not a.no_suggest:
-        from .suggest import suggest
-        log("looking for parts to move or rotate")
-        planes = {b.net_names[n] for n in b.planes}
-        sugg = suggest(b.d, planes, best["out"]["unrouted"], best["hot_all"], best["setup"],
-                       cli.fit_jobs(a.jobs, a.jobs, log), log, res=b.res, budget=max(60.0, 2.0 * best["secs"]))
+        from .suggest import suggest, suggest_budget
+        jobs = cli.fit_jobs(a.jobs, a.jobs, log)
+        budget = suggest_budget(best["secs"], jobs)
+        if budget is None:
+            log("not looking for parts to move: each would be checked by routing the board again, "
+                "%.0f minutes each, %d at a time" % (best["secs"] / 60, jobs))
+            sugg = []
+        else:
+            log("looking for parts to move or rotate")
+            planes = {b.net_names[n] for n in b.planes}
+            sugg = suggest(b.d, planes, best["out"]["unrouted"], best["hot_all"], best["setup"],
+                           jobs, log, res=b.res, budget=budget)
         res["suggestions"] = [{"text": g["text"], "unrouted": g["unrouted"], "vias": g["vias"],
                                "ref": g["move"][1], "rot": g["move"][2], "dx": g["move"][3], "dy": g["move"][4]}
                               for g in sugg[:6]]

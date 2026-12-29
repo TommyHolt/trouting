@@ -283,13 +283,27 @@ def _init_route(board_json, png_dir, until=None, stop=None):
 _BOARD_FROM = None
 
 
+def worker_bytes(b, fork):
+    """Memory a worker needs for board b, measured (within some 5%, a little over) on
+    big boards: per grid node (cells times layers) the search's own (26 bytes) and an
+    occupancy count per shape class (2 bytes each: track and via classes, two more for
+    narrow and exact ones); per cell, maps of a layer made while routing (25 bytes);
+    150 MB besides. A spawned worker (Windows, macOS) reads the board again: its
+    distance fields too (13 bytes a node per clearance class), which forked ones share."""
+    rules = b.net_rule
+    K = (len({(r["width"], b.cc[n]) for n, r in enumerate(rules)})
+         + len({(r["via_d"], r["via_drill"], b.cc[n]) for n, r in enumerate(rules)}) + 2)
+    N = b.W * b.H * b.L
+    each = (26 + 2 * K) * N + 25 * b.W * b.H + (150 << 20)
+    return each if fork else each + (12 * len(b.clrs) + 1) * N
+
+
 def fit_jobs(jobs, n_items, log):
-    """jobs, cut to the workers that fit in free memory for the board read last: a
-    worker needs about 50 bytes per grid cell per layer (measured), a spawned one
-    (Windows, macOS) the board read again on top."""
+    """jobs, cut to the workers that fit in free memory for the board read last (see
+    worker_bytes)."""
     from .parallel import fit_jobs as fit, use_fork
     b = _BOARD
-    each = 50 * b.W * b.H * b.L * (1 if use_fork() else 2) + (50 << 20)
+    each = worker_bytes(b, use_fork())
     want = max(1, min(jobs, n_items))
     n, free = fit(want, each)
     if n < want:
@@ -516,6 +530,9 @@ def main(argv=None):
                     help="the plane layers, by name, for --plane-cost and the setups' plane costs "
                          "(default: for each net poured over a quarter of the board, the lowest "
                          "layer where its pour is near its biggest). Empty: no plane layers")
+    ap.add_argument("--suggest-minutes", type=float, default=15.0, metavar="M",
+                    help="the most time the search for parts to move may take (each move is checked by routing "
+                         "the board again; skipped when that can't fit; default %(default)g)")
     ap.add_argument("--no-suggest", action="store_true",
                     help="if the board doesn't route fully, don't look for parts to move or rotate")
     ap.add_argument("--png", metavar="FILE",
@@ -592,12 +609,17 @@ def main(argv=None):
         # a board that didn't route: which part to move or rotate (each checked by routing)
         sugg = None
         if best["out"]["unrouted"] and not a.no_suggest:
-            from .suggest import suggest
+            from .suggest import suggest, suggest_budget
             log("\nlooking for parts to move or rotate:")
-            planes = {_BOARD.net_names[n] for n in _BOARD.planes}
-            budget = max(60.0, 2.0 * best["secs"])
-            sugg = suggest(_BOARD.d, planes, best["out"]["unrouted"], best["hot_all"], best["setup"],
-                           fit_jobs(a.jobs, a.jobs, log), log, res=_BOARD.res, budget=budget)
+            jobs = fit_jobs(a.jobs, a.jobs, log)
+            budget = suggest_budget(best["secs"], jobs, a.suggest_minutes)
+            if budget is None:
+                log("  skipped: each move would be checked by routing the board again, %.0f minutes each, %d at a "
+                    "time (--suggest-minutes M to give it more than %g minutes)" % (best["secs"] / 60, jobs, a.suggest_minutes))
+            else:
+                planes = {_BOARD.net_names[n] for n in _BOARD.planes}
+                sugg = suggest(_BOARD.d, planes, best["out"]["unrouted"], best["hot_all"], best["setup"],
+                               jobs, log, res=_BOARD.res, budget=budget)
 
         # report
         u = best["out"]["unrouted"]
