@@ -1562,7 +1562,7 @@ class Router:
                         for w in ways:
                             if w not in uniq:
                                 uniq.append(w)
-                        cands.append((n, [[dict(t, a=p, b=q) for p, q in zip(w, w[1:])] for w in uniq]))
+                        cands.append((n, [[dict(t, a=p, b=q) for p, q in zip(w, w[1:])] for w in uniq], t, end))
         out_v = [{"net": b.net_names[n], "at": [round(b.cx(x), 4), round(b.cy(y), 4)],
                   "d": r["via_d"], "drill": r["via_drill"], "layers": [b.layers[0], b.layers[-1]]}
                  for x, y in sorted(set(vias))]
@@ -1683,7 +1683,7 @@ class Router:
             return not any(m != n and piece.distance(g) < (c[ci] if isinstance(c, list) else c if fixed else max(c, cn))
                            + 0.005 for g, m, c, fixed in near)
 
-        for n, ways in cands:
+        for n, ways, t0, end in cands:
             t = ways[0][0]
             l = b.li[t["layer"]]
             if t["w"] < max(min_track, b.net_rule[n].get("min_width", 0.0)) - 1e-6:   # under the minimum: no more of it
@@ -1692,9 +1692,27 @@ class Router:
                 piece = shapely.LineString([t["a"]] + [x["b"] for x in ts]).buffer(t["w"] / 2)
                 if fits(n, l, piece):
                     ok.append((n, l, piece))
+                    # a first piece straight on from the track lengthens it instead: two
+                    # pieces in a line would leave one wholly inside the pad, which
+                    # KiCad's Cleanup Tracks and Vias offers to delete
+                    if self.straight_on(t0, end, ts[0]):
+                        t0[end] = ts[0]["b"]
+                        ts = ts[1:]
                     tracks += ts
                     break
         return ok
+
+    @staticmethod
+    def straight_on(t, end, piece):
+        """Whether piece, starting at t's end `end`, goes on in t's own direction."""
+        ux, uy = t["b"][0] - t["a"][0], t["b"][1] - t["a"][1]
+        if end == "a":
+            ux, uy = -ux, -uy
+        vx, vy = piece["b"][0] - piece["a"][0], piece["b"][1] - piece["a"][1]
+        lu, lv = math.hypot(ux, uy), math.hypot(vx, vy)
+        if lu < 1e-9 or lv < 1e-9 or piece["w"] != t["w"] or piece["layer"] != t["layer"]:
+            return False
+        return abs(ux * vy - uy * vx) < 1e-4 * lu * lv and ux * vx + uy * vy > 0
 
     def result(self):
         tracks, vias, cands = [], [], []
