@@ -11,7 +11,8 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUG = os.environ.get("TROUTING_PLUGIN_DIR")
 sys.path[:0] = [PLUG, os.path.join(PLUG, "_deps")] if PLUG else [ROOT]
-from trouting.board import Board, split_net_ties  # noqa: E402
+from shapely.geometry import Point  # noqa: E402
+from trouting.board import Board, shape_of, split_net_ties  # noqa: E402
 from trouting.router import Options, Router  # noqa: E402
 from trouting.suggest import suggest_budget  # noqa: E402
 
@@ -77,6 +78,20 @@ o.log = lambda *a: None
 r = Router(b, o)
 r.run()
 check("both nets reach the net tie's pads", r.result()["unrouted"], [])
+
+
+def via_blocked(x, y):
+    i = int((y - b.oy) / b.res) * b.W + int((x - b.ox) / b.res)
+    return bool(b.via_block[i])
+
+
+# KiCad holds a via's hole 0.25 mm from the bridge, the tied nets' vias too: centres
+# 0.25 + 0.15 (half the 0.3 drill) from it
+check("a via 0.33 mm from the bridge: kept out (its hole would come too close)", via_blocked(20.0, 20.4), True)
+check("a via 0.43 mm from it: allowed", via_blocked(20.0, 20.5), False)
+br = shape_of(d["copper_shapes"][0])
+near = [v["at"] for v in r.result()["vias"] if br.distance(Point(v["at"])) < 0.25 + v["drill"] / 2 - 1e-6]
+check("no routed via's hole within the hole clearance of the bridge", near, [])
 
 # ---- the search for parts to move: how long ----
 check("a board routed in 30 s, 8 at a time: a minute", suggest_budget(30, 8), 60.0)

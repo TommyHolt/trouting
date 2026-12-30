@@ -43,8 +43,9 @@ def split_net_ties(d):
     board's smallest clearance of the tie's pads goes (no other net comes that close
     to the pads anyway); what's left (the middle of a long bridge) stays copper of no
     net, so other nets still keep off it. A shape of a footprint that touches pads of
-    two nets or more counts as a bridge. (d itself is left as it is: a shallow copy if
-    anything changes.)"""
+    two nets or more counts as a bridge. The whole bridges are kept in d["tie_bridges"]:
+    KiCad still holds a via's hole to the hole clearance from them, the tied nets' vias
+    too. (d itself is left as it is: a shallow copy if anything changes.)"""
     pads = {}
     for p in d["pads"]:
         if p.get("net"):
@@ -52,7 +53,7 @@ def split_net_ties(d):
     # (the smallest clearance set anywhere: a board minimum of 0 means none set)
     clr = [x for x in [r.get("clearance") for r in d["nets"].values()] + [d["rules"].get("min_clearance")] if x]
     clr = min(clr) if clr else 0.0
-    out, changed = [], False
+    out, bridges, changed = [], [], False
     for c in d["copper_shapes"]:
         if c.get("net") or c.get("ref") not in pads:
             out.append(c)
@@ -66,6 +67,7 @@ def split_net_ties(d):
             out.append(c)
             continue
         changed = True
+        bridges.append(c)
         rest = g.difference(unary_union([q.buffer(max(clr, 1e-3)) for q in near]))
         for part in getattr(rest, "geoms", [rest]):
             if isinstance(part, Polygon) and not part.is_empty and part.area > 1e-9:
@@ -74,6 +76,7 @@ def split_net_ties(d):
         return d
     d = dict(d)
     d["copper_shapes"] = out
+    d["tie_bridges"] = bridges
     return d
 
 
@@ -471,6 +474,13 @@ class Board:
                 for ln in k["layers"]:
                     if ln in self.li:
                         self.via_block[self.cells_in(g, self.li[ln])] = 1
+        # a net tie's bridge: a via's hole keeps the hole clearance from it, a via of
+        # the tied nets too (their tracks may run on it)
+        drill = max([r["via_drill"] for r in self.net_rule] + [0.0])
+        for s in self.d.get("tie_bridges", []):
+            g = shape_of(s).buffer(self.hole_clr + drill / 2 + 0.005)
+            for l in range(L):
+                self.via_block[self.cells_in(g, l)] = 1
 
     def item_clr_in(self, c, fixed, ci):
         """The clearance an item (clearance c, see collect_items) keeps from a net of class ci."""
