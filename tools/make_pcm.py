@@ -41,7 +41,7 @@ META = {
         "net at once with negotiated congestion, stitches GND into its pour with short tracks and vias, "
         "uses the board's own net classes and rules, and puts the result in the open board (Ctrl+Z undoes it). "
         "It can route only the nets you select, runs differential pairs side by side at their net class's pair "
-        "width and gap, and shows how far it has got while it works. When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
+        "width and gap with their lengths evened out, can put vias in a QFN's ground pad, and shows how far it has got while it works. When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
         "checked by routing the board with it.\n\nOn first use it installs numpy, scipy and shapely into its "
         "own folder with KiCad's pip (it asks first). %s."),
     "identifier": "com.github.tommyholt.trouting",
@@ -60,7 +60,7 @@ FULL_IPC = (
     "net at once with negotiated congestion, stitches GND into its pour with short tracks and vias, "
     "uses the board's own net classes and rules, and puts the result in the open board (Ctrl+Z undoes it). "
     "It can route only the nets you select, runs differential pairs side by side at their net class's pair "
-    "width and gap, and shows how far it has got while it works. When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
+    "width and gap with their lengths evened out, can put vias in a QFN's ground pad, and shows how far it has got while it works. When a board can't be routed as placed, it suggests which part to move or rotate, each suggestion "
     "checked by routing the board with it.\n\nKiCad installs numpy, scipy, shapely and kicad-python into "
     "the plugin's own Python environment. %s.")
 
