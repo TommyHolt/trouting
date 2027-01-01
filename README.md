@@ -74,6 +74,9 @@ then the plugin fetches the same packages from PyPI itself, each checked
 against PyPI's SHA-256). The router runs in a
 process of its own, so the editor stays responsive and you can cancel.
 
+Everything runs on your own computer: your board is never sent anywhere, and
+apart from that one-time package download Trouting doesn't use the internet.
+
 It works with KiCad 9 and 10 on Linux, 64-bit Windows and macOS (Apple
 Silicon and Intel). On Linux it is tested with the KiCad 9 snap and KiCad's
 AppImage. On Windows, on an Apple Silicon Mac and with the AppImage on Linux,
